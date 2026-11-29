@@ -8,6 +8,7 @@ pub fn write_comparison_report(
     output_path: &Path,
     format: &str,
 ) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output_path, &["json", "csv", "html"])?;
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -39,7 +40,13 @@ pub fn write_comparison_report(
 }
 
 fn csv_escape(s: &str) -> String {
-    let cleaned = s.replace('\r', " ").replace('\n', " ");
+    let mut cleaned = s.replace('\r', " ").replace('\n', " ");
+    let trimmed = cleaned.trim_start();
+    if let Some(first) = trimmed.chars().next() {
+        if matches!(first, '=' | '+' | '-' | '@' | '\t') && cleaned.trim() != "—" {
+            cleaned = format!("'{}", cleaned);
+        }
+    }
     if cleaned.contains(',') || cleaned.contains('"') || cleaned.contains(';') {
         format!("\"{}\"", cleaned.replace('"', "\"\""))
     } else {
@@ -80,6 +87,7 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn build_html_report(result: &ComparisonResult) -> String {
@@ -118,6 +126,7 @@ fn build_html_report(result: &ComparisonResult) -> String {
 <html lang="tr">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
 <title>PDFKit Karşılaştırma Raporu</title>
 <style>
   body {{ font-family: system-ui, -apple-system, sans-serif; margin: 24px; color: #18181b; background: #fafafa; }}

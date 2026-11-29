@@ -31,8 +31,10 @@
 
   async function handleOpenRecent(file: RecentFile) {
     try {
-      await openPdfDocument(file.path);
-      currentView.set("editor");
+      const id = await openPdfDocument(file.path);
+      if (id) {
+        currentView.set("editor");
+      }
     } catch (e) {
       console.warn("Could not open recent file:", e);
     }

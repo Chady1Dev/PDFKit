@@ -27,6 +27,7 @@ pub async fn merge_pdfs(inputs: Vec<String>, output: String) -> Result<OpResult,
 }
 
 fn merge_documents(inputs: &[PathBuf], output: &Path) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     if inputs.len() < 2 {
         return Err(PdfError::NotEnoughInputs(2));
     }

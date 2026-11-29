@@ -153,6 +153,15 @@ pub fn extract_document(
     path: &Path,
     enriched_pages: Option<&[EnrichedPageData]>,
 ) -> Result<ExtractedDocument, PdfError> {
+    extract_document_with_password(path, None, enriched_pages)
+}
+
+/// Extracts complete structured information from a PDF file on disk, with optional password decryption.
+pub fn extract_document_with_password(
+    path: &Path,
+    password: Option<&str>,
+    enriched_pages: Option<&[EnrichedPageData]>,
+) -> Result<ExtractedDocument, PdfError> {
     if !path.exists() {
         return Err(PdfError::Custom(format!(
             "Dosya bulunamadı: {}",
@@ -160,19 +169,24 @@ pub fn extract_document(
         )));
     }
 
-    let doc = Document::load(path).map_err(|e| {
-        PdfError::Custom(format!(
-            "PDF dosyası okunamadı veya bozuk ({}): {}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("bilinmeyen"),
-            e
-        ))
-    })?;
-
-    if doc.is_encrypted() {
-        return Err(PdfError::Encrypted);
-    }
+    let doc = if let Some(pw) = password.filter(|s| !s.is_empty()) {
+        Document::load_with_password(path, pw).map_err(|_| PdfError::WrongPassword)?
+    } else {
+        let loaded = Document::load(path).map_err(|e| {
+            PdfError::Custom(format!(
+                "PDF dosyası okunamadı veya bozuk ({}): {}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("bilinmeyen"),
+                e
+            ))
+        })?;
+        if loaded.is_encrypted() {
+            Document::load_with_password(path, "").map_err(|_| PdfError::Encrypted)?
+        } else {
+            loaded
+        }
+    };
 
     let pages_map = doc.get_pages();
     if pages_map.is_empty() {

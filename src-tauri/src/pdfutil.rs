@@ -199,3 +199,80 @@ pub fn escape_pdf_text(text: &str) -> String {
     }
     out
 }
+
+/// Validates input/output file paths against:
+/// - Empty paths and NUL bytes
+/// - NTFS Alternate Data Streams (`file.pdf:hidden`)
+/// - Windows reserved device names (`CON`, `NUL`, `COM1`, etc.)
+/// - Disallowed file extensions outside `allowed_exts`
+pub fn validate_output_path(path: &std::path::Path, allowed_exts: &[&str]) -> Result<(), PdfError> {
+    let s = path.to_string_lossy();
+    if s.trim().is_empty() || s.contains('\0') {
+        return Err(PdfError::Custom("Geçersiz veya boş dosya yolu.".into()));
+    }
+
+    let stripped = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\\.\"))
+        .unwrap_or(&s);
+    let after_drive = if stripped.as_bytes().get(1) == Some(&b':')
+        && stripped.as_bytes().first().map_or(false, |b| b.is_ascii_alphabetic())
+    {
+        &stripped[2..]
+    } else {
+        stripped
+    };
+    if after_drive.contains(':') {
+        return Err(PdfError::Custom(
+            "Güvenlik kısıtlaması: Geçersiz dosya yolu (ADS).".into(),
+        ));
+    }
+
+    if let Some(stem) = path.file_stem().and_then(|st| st.to_str()) {
+        let upper = stem.trim().to_ascii_uppercase();
+        let is_reserved = matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if is_reserved {
+            return Err(PdfError::Custom(
+                "Güvenlik kısıtlaması: Rezerve edilmiş sistem dosya adı kullanılamaz.".into(),
+            ));
+        }
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed_exts.iter().any(|allowed| allowed.eq_ignore_ascii_case(&ext)) {
+        return Err(PdfError::Custom(format!(
+            "Güvenlik kısıtlaması: Yalnızca .{} uzantılı dosyalara yazma izni vardır.",
+            allowed_exts.join(", .")
+        )));
+    }
+
+    Ok(())
+}

@@ -25,6 +25,7 @@ pub async fn compress_pdf(
 }
 
 fn compress_document(input: &Path, output: &Path, level: &str) -> Result<CompressResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     let before_bytes = std::fs::metadata(input)?.len();
 
     let mut doc = Document::load(input)?;

@@ -67,14 +67,15 @@ export function renderArrow(
 export function drawSingleAnnotation(
   offCtx: CanvasRenderingContext2D,
   item: Annotation,
-  saveScale: number,
-  highlighterColors: string[] = defaultHighlighterColors
+  _scaleHint: number = 1,
+  highlighterColors: string[] = defaultHighlighterColors,
+  onImageLoad?: () => void
 ) {
   offCtx.save();
-  if (item.blendMode === "destination-out" && item.points) {
+  if (item.blendMode === "destination-out" && item.points && item.points.length > 1) {
     offCtx.globalCompositeOperation = "destination-out";
     offCtx.strokeStyle = "rgba(0,0,0,1)";
-    offCtx.lineWidth = (item.strokeWidth || 20) / saveScale;
+    offCtx.lineWidth = item.strokeWidth || 12;
     offCtx.lineCap = "round";
     offCtx.lineJoin = "round";
     offCtx.beginPath();
@@ -84,7 +85,7 @@ export function drawSingleAnnotation(
     }
     offCtx.stroke();
     offCtx.globalCompositeOperation = "source-over";
-  } else if (item.type === "stroke" && item.points) {
+  } else if (item.type === "stroke" && item.points && item.points.length > 1) {
     if (item.opacity !== undefined) offCtx.globalAlpha = item.opacity;
     offCtx.strokeStyle = item.color || "#000";
     offCtx.lineWidth = item.strokeWidth || 3;
@@ -96,9 +97,10 @@ export function drawSingleAnnotation(
       offCtx.lineTo(item.points[i].x, item.points[i].y);
     }
     offCtx.stroke();
-  } else if (item.type === "highlighter" && item.points) {
+  } else if (item.type === "highlighter" && item.points && item.points.length > 1) {
+    if (item.opacity !== undefined) offCtx.globalAlpha = item.opacity;
     offCtx.strokeStyle = item.color || highlighterColors[0];
-    offCtx.lineWidth = 18;
+    offCtx.lineWidth = item.strokeWidth || 18;
     offCtx.lineCap = "round";
     offCtx.lineJoin = "round";
     offCtx.beginPath();
@@ -119,9 +121,11 @@ export function drawSingleAnnotation(
       offCtx.fillStyle = item.fillColor;
       offCtx.fillRect(item.x, item.y, item.width || 0, item.height || 0);
     }
-    offCtx.strokeStyle = item.color || "#000";
-    offCtx.lineWidth = item.strokeWidth || 3;
-    offCtx.strokeRect(item.x, item.y, item.width || 0, item.height || 0);
+    if (item.color && item.color !== "transparent") {
+      offCtx.strokeStyle = item.color;
+      offCtx.lineWidth = item.strokeWidth || 3;
+      offCtx.strokeRect(item.x, item.y, item.width || 0, item.height || 0);
+    }
   } else if (item.type === "redact" && item.x !== undefined && item.y !== undefined) {
     offCtx.fillStyle = item.fillColor || "#000000";
     offCtx.fillRect(item.x, item.y, item.width || 0, item.height || 0);
@@ -130,14 +134,16 @@ export function drawSingleAnnotation(
     const rx = (item.width || 0) / 2;
     const ry = (item.height || 0) / 2;
     offCtx.beginPath();
-    offCtx.ellipse(item.x + rx, item.y + ry, rx, ry, 0, 0, Math.PI * 2);
+    offCtx.ellipse(item.x + rx, item.y + ry, Math.abs(rx), Math.abs(ry), 0, 0, Math.PI * 2);
     if (item.fillColor && item.fillColor !== "transparent") {
       offCtx.fillStyle = item.fillColor;
       offCtx.fill();
     }
-    offCtx.strokeStyle = item.color || "#000";
-    offCtx.lineWidth = item.strokeWidth || 3;
-    offCtx.stroke();
+    if (item.color && item.color !== "transparent") {
+      offCtx.strokeStyle = item.color;
+      offCtx.lineWidth = item.strokeWidth || 3;
+      offCtx.stroke();
+    }
   } else if (item.type === "line" && item.startX !== undefined && item.startY !== undefined && item.endX !== undefined && item.endY !== undefined) {
     if (item.opacity !== undefined) offCtx.globalAlpha = item.opacity;
     offCtx.strokeStyle = item.color || "#000";
@@ -166,6 +172,14 @@ export function drawSingleAnnotation(
         item.width || 120,
         item.height || 60
       );
+    } else if (item.imageData && typeof item.imageData === "string" && !item.imageEl) {
+      const tempImg = new Image();
+      tempImg.onload = () => {
+        item.imageEl = tempImg;
+        onImageLoad?.();
+      };
+      tempImg.src = item.imageData;
+      item.imageEl = tempImg;
     }
   } else if (item.rects && item.rects.length > 0) {
     if (item.opacity !== undefined) offCtx.globalAlpha = item.opacity;

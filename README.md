@@ -17,8 +17,8 @@
 
 <br/>
 
-[📥 Windows Kurulum Paketi (.exe)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.0.1/PDFkit_1.0.1_x64-setup.exe) • 
-[🏢 Kurumsal Dağıtım Paketi (.msi)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.0.1/PDFkit_1.0.1_x64_tr-TR.msi) • 
+[📥 Windows Kurulum Paketi (.exe)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.1.0/PDFkit_1.1.0_x64-setup.exe) • 
+[🏢 Kurumsal Dağıtım Paketi (.msi)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.1.0/PDFkit_1.1.0_x64_tr-TR.msi) • 
 [📖 Teknik Dokümantasyon](DOCUMENTATION.md)
 
 </div>
@@ -66,6 +66,10 @@ Günlük belge işlemlerinde genellikle iki seçenek arasında kalınır:
 | Filigran temizleme | ✅ | ❌ Ücretli sürümde | ❌ |
 | PDF → Word / Excel / PowerPoint | ✅ *(Word ve PPTx için Python gerekir)* | ❌ Ücretli sürümde | ❌ |
 | Belge düzenini koruma | ✅ | ✅ | ⚠️ PDF çizim olarak açılır, düzen kayabilir |
+| PDF karşılaştırma (metin + görsel + rapor) | ✅ | ❌ Ücretli sürümde | ❌ |
+| E-İmza / Mali Mühür doğrulama (PAdES) | ✅ | ✅ | ⚠️ Sınırlı |
+| Metadata & gizli veri temizleme (Sanitize) | ✅ | ❌ Ücretli sürümde | ❌ |
+| Şifreli PDF'i editörde açma & Ctrl+K komut paleti | ✅ | ✅ | ⚠️ Kısmi |
 
 ---
 
@@ -93,7 +97,9 @@ Geleneksel araçlar metnin üstünü sadece siyah bir kutuyla örter; altındaki
 - **Sayfa Yönetimi:** Sayfaları sürükle-bırak yöntemiyle sıralama, döndürme, silme, bölme ve birleştirme.
 - **İçerik Düzenleme:** Metin, şekil, vurgulama ve el yazısı imza ekleme.
 - **Form Doldurma:** AcroForm alanlarını algılama ve Türkçe karakter desteğiyle doldurma.
-- **Güvenlik:** AES-256 şifreleme; yazdırma, kopyalama ve düzenleme izinlerini kısıtlama.
+- **Güvenlik & Kurumsal Araçlar:** AES-256 şifreleme ve izin kısıtlama, şifreli PDF'leri editör ve karşılaştırma ekranında anında bellekte açma, **PAdES E-İmza / Mali Mühür** sertifika & `/ByteRange` doğrulaması ve tek tıkla **Metadata & Gizli Veri Temizleyici (Sanitize)**.
+- **PDF Karşılaştırma:** İki PDF belgesini yan yana metin, piksel ve yapısal olarak kıyaslama; çevrimdışı HTML/CSV/JSON rapor dışa aktarma.
+- **Hızlı Komut Paleti (`Ctrl + K`):** Sayfa atlama, araç geçişi, koyu mod ve son dosyalara klavyeden anında erişim.
 - **Sıkıştırma:** Kayıpsız veya dengeli sıkıştırma profilleri.
 - **Doğrudan Yazdırma:** Windows yazıcı sürücüleriyle doğrudan iletişim.
 
@@ -111,10 +117,10 @@ PDFkit; Active Directory (GPO), Microsoft Intune, SCCM veya PDQ Deploy ile merke
 
 ```powershell
 # Sessiz (Silent) Kurulum
-msiexec.exe /i "PDFkit_1.0.1_x64_tr-TR.msi" /qn /norestart
+msiexec.exe /i "PDFkit_1.1.0_x64_tr-TR.msi" /qn /norestart
 
 # Sessiz Kaldırma
-msiexec.exe /x "PDFkit_1.0.1_x64_tr-TR.msi" /qn /norestart
+msiexec.exe /x "PDFkit_1.1.0_x64_tr-TR.msi" /qn /norestart
 ```
 Detaylı bilgi için [DOCUMENTATION.md](DOCUMENTATION.md) dosyasına göz atabilirsiniz.
 

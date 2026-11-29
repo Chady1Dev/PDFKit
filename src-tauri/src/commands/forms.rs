@@ -1196,6 +1196,7 @@ fn fill_fields(
     output: &Path,
     values: &HashMap<String, String>,
 ) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     let mut doc = Document::load(input)?;
     let font_info = load_system_truetype_font();
     let ids = field_ids(&doc);
@@ -1450,6 +1451,7 @@ fn stamp(
     width: f64,
     height: f64,
 ) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     let mut doc = Document::load(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);

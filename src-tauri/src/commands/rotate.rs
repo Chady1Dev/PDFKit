@@ -29,6 +29,7 @@ fn rotate_document(
     angle: i64,
     output: &Path,
 ) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     if angle % 90 != 0 {
         return Err(PdfError::InvalidAngle(angle));
     }

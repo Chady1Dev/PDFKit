@@ -115,20 +115,23 @@ pub fn find_python_script(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         }
     }
 
-    // 3. Fallback dev paths
-    let dev_candidates = [
-        "PDFKit/src-tauri/scripts/python_engine/dispatcher.py",
-        "PDFKit/scripts/python_engine/dispatcher.py",
-        "python_engine/dispatcher.py",
-        "src-tauri/scripts/python_engine/dispatcher.py",
-        "src-tauri/scripts/pdf2docx_engine.py",
-        "scripts/pdf2docx_engine.py",
-        "../python_engine/dispatcher.py",
-        "../src-tauri/scripts/pdf2docx_engine.py",
-    ];
-    for p in &dev_candidates {
-        if Path::new(p).exists() {
-            return Ok(PathBuf::from(p));
+    // 3. Fallback dev paths (debug builds only so production never loads from untrusted CWD)
+    #[cfg(debug_assertions)]
+    {
+        let dev_candidates = [
+            "PDFKit/src-tauri/scripts/python_engine/dispatcher.py",
+            "PDFKit/scripts/python_engine/dispatcher.py",
+            "python_engine/dispatcher.py",
+            "src-tauri/scripts/python_engine/dispatcher.py",
+            "src-tauri/scripts/pdf2docx_engine.py",
+            "scripts/pdf2docx_engine.py",
+            "../python_engine/dispatcher.py",
+            "../src-tauri/scripts/pdf2docx_engine.py",
+        ];
+        for p in &dev_candidates {
+            if Path::new(p).exists() {
+                return Ok(PathBuf::from(p));
+            }
         }
     }
 

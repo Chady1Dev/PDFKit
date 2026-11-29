@@ -22,6 +22,9 @@ export interface PendingDropFiles {
 }
 
 export const pendingFiles = writable<PendingDropFiles | null>(null);
+export const isCommandPaletteOpen = writable<boolean>(false);
+export const pendingPageJump = writable<number | null>(null);
+export const pendingOpenSearch = writable<boolean>(false);
 
 // --- Theme -----------------------------------------------------------------
 

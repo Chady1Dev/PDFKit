@@ -86,19 +86,15 @@ pub async fn read_binary_file(path: String) -> Result<Vec<u8>, PdfError> {
             .trim_matches('\'')
             .trim();
         let p = std::path::Path::new(clean_path);
-        let ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-
         const ALLOWED_READ_EXTS: &[&str] = &[
             "pdf", "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif",
         ];
+        crate::pdfutil::validate_output_path(p, ALLOWED_READ_EXTS)?;
 
-        if !ALLOWED_READ_EXTS.contains(&ext.as_str()) {
+        let meta = std::fs::metadata(clean_path)?;
+        if meta.len() > 512 * 1024 * 1024 {
             return Err(PdfError::Custom(
-                "Güvenlik kısıtlaması: Yalnızca PDF ve desteklenen görsel dosyaları okunabilir.".into(),
+                "Dosya boyutu güvenlik sınırını (512 MB) aşıyor.".into(),
             ));
         }
 

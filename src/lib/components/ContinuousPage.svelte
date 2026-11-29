@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, onDestroy, tick } from "svelte";
   import type { PdfDocHandle, PdfLink } from "../pdf";
   import type { Annotation } from "../docStore";
+  import { drawSingleAnnotation, defaultHighlighterColors } from "../editor/render";
   import { FileText } from "@lucide/svelte";
 
   export let page: number;
@@ -18,18 +19,33 @@
   let canvasEl: HTMLCanvasElement | null = null;
   let overlayEl: HTMLCanvasElement | null = null;
   let textLayerEl: HTMLDivElement | null = null;
-  let pageDims = { width: 595, height: 842 }; // Standard A4 default points
+  let pageDims = { width: 595, height: 842 }; // Immutable PDF point dimensions
+  let hasLoadedDims = false;
+  let dimsToken = 0;
+
   let renderedScale = 0;
+  let renderedTextScale = 0;
   let isRendered = false;
   let lastHandle: PdfDocHandle | null = null;
+  let lastCanvasEl: HTMLCanvasElement | null = null;
   let links: PdfLink[] = [];
+  let linksLoadedForKey = "";
+
+  // Serialized + debounced render control to prevent rapid-zoom race conditions
+  let renderToken = 0;
+  let isRenderingInFlight = false;
+  let pendingRenderScale: number | null = null;
+  let zoomDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function updatePageDims() {
     if (!handle) return;
+    const tok = ++dimsToken;
+    const targetHandle = handle;
     try {
-      const dims = await handle.getPageDimensions(page);
-      if (dims && dims.width > 0 && dims.height > 0) {
-        pageDims = dims;
+      const dims = await targetHandle.getPageDimensions(page);
+      if (tok === dimsToken && handle === targetHandle && dims && dims.width > 0 && dims.height > 0) {
+        pageDims = { width: dims.width, height: dims.height };
+        hasLoadedDims = true;
       }
     } catch (e) {
       console.warn(`Dims error for page ${page}:`, e);
@@ -40,225 +56,228 @@
     updatePageDims();
   });
 
+  onDestroy(() => {
+    if (zoomDebounceTimer) {
+      clearTimeout(zoomDebounceTimer);
+      zoomDebounceTimer = null;
+    }
+    renderToken++;
+    dimsToken++;
+  });
+
   $: pagePixelWidth = Math.round(pageDims.width * scale);
   $: pagePixelHeight = Math.round(pageDims.height * scale);
 
-  let lastCanvasEl: HTMLCanvasElement | null = null;
-
   $: if (handle !== lastHandle) {
     lastHandle = handle;
+    hasLoadedDims = false;
     isRendered = false;
+    renderedScale = 0;
+    renderedTextScale = 0;
+    pendingRenderScale = null;
+    links = [];
+    linksLoadedForKey = "";
+    renderToken++;
+    if (zoomDebounceTimer) {
+      clearTimeout(zoomDebounceTimer);
+      zoomDebounceTimer = null;
+    }
     updatePageDims();
     if (isVisible) {
-      tick().then(renderPageContent);
+      tick().then(() => scheduleRender(true));
     }
   }
 
   $: if (!isVisible) {
     isRendered = false;
     renderedScale = 0;
+    renderedTextScale = 0;
+    pendingRenderScale = null;
+    renderToken++;
+    if (zoomDebounceTimer) {
+      clearTimeout(zoomDebounceTimer);
+      zoomDebounceTimer = null;
+    }
   }
 
-  $: if (isVisible && canvasEl && (renderedScale !== scale || !isRendered || canvasEl !== lastCanvasEl)) {
+  $: if (isVisible && canvasEl && (!isRendered || Math.abs(renderedScale - scale) > 0.001 || canvasEl !== lastCanvasEl)) {
     lastCanvasEl = canvasEl;
-    renderedScale = scale;
-    tick().then(renderPageContent);
+    const targetScale = scale;
+    const immediate = !isRendered;
+    tick().then(() => scheduleRender(immediate, targetScale));
   }
 
-  async function renderPageContent() {
-    if (!canvasEl) return;
+  function scheduleRender(immediate: boolean, targetScale: number = scale) {
+    if (zoomDebounceTimer) {
+      clearTimeout(zoomDebounceTimer);
+      zoomDebounceTimer = null;
+    }
+    if (!isVisible || !canvasEl || !handle) return;
+
+    if (immediate) {
+      runSerializedRender(targetScale);
+    } else {
+      zoomDebounceTimer = setTimeout(() => {
+        zoomDebounceTimer = null;
+        runSerializedRender(scale);
+      }, 70);
+    }
+  }
+
+  async function runSerializedRender(targetScale: number) {
+    if (!isVisible || !canvasEl || !handle) return;
+
+    if (isRenderingInFlight) {
+      pendingRenderScale = targetScale;
+      return;
+    }
+
+    isRenderingInFlight = true;
+    pendingRenderScale = null;
+    const token = ++renderToken;
+    const targetHandle = handle;
+
     try {
-      const rendered = await handle.renderPage(page, scale);
-      if (rendered && rendered.width > 0 && rendered.height > 0 && scale > 0) {
-        const actualWidth = rendered.width / scale;
-        const actualHeight = rendered.height / scale;
-        if (Math.abs(pageDims.width - actualWidth) > 0.5 || Math.abs(pageDims.height - actualHeight) > 0.5) {
-          pageDims = { width: actualWidth, height: actualHeight };
+      if (!hasLoadedDims) {
+        await updatePageDims();
+        if (token !== renderToken || !canvasEl || !isVisible || handle !== targetHandle) {
+          return;
         }
       }
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const renderScale = Math.min(targetScale * dpr, 4.5);
+      const rendered = await targetHandle.renderPage(page, renderScale);
+
+      if (token !== renderToken || !canvasEl || !isVisible || handle !== targetHandle) {
+        return;
+      }
+
       canvasEl.width = rendered.width;
       canvasEl.height = rendered.height;
-      canvasEl.style.width = `${rendered.width}px`;
-      canvasEl.style.height = `${rendered.height}px`;
-      const ctx = canvasEl.getContext("2d")!;
-      ctx.drawImage(rendered, 0, 0);
-
-      if (overlayEl) {
-        overlayEl.width = rendered.width;
-        overlayEl.height = rendered.height;
-        overlayEl.style.width = `${rendered.width}px`;
-        overlayEl.style.height = `${rendered.height}px`;
-        if (!isCurrentPage) {
-          drawAnnotations(overlayEl, annotations, scale);
-        }
-      }
-
-      if (textLayerEl) {
-        textLayerEl.style.width = `${rendered.width}px`;
-        textLayerEl.style.height = `${rendered.height}px`;
-        try {
-          await handle.renderTextLayer(page, scale, textLayerEl);
-        } catch {}
-      }
-
-      try {
-        links = await handle.getPageLinks(page, scale);
-      } catch {
-        links = [];
+      const ctx = canvasEl.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(rendered, 0, 0);
       }
 
       isRendered = true;
-    } catch (e) {
-      console.error(`Error rendering continuous page ${page}:`, e);
-    }
-  }
+      renderedScale = targetScale;
 
-  $: if (isRendered && overlayEl && annotations) {
-    if (!isCurrentPage) {
-      drawAnnotations(overlayEl, annotations, scale);
-    } else {
-      const ctx = overlayEl.getContext("2d");
-      if (ctx) ctx.clearRect(0, 0, overlayEl.width, overlayEl.height);
-    }
-  }
-
-  function drawAnnotations(canvas: HTMLCanvasElement, list: Annotation[], s: number) {
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (!list || list.length === 0) return;
-
-    for (const ann of list) {
-      ctx.save();
-      if (ann.opacity !== undefined) ctx.globalAlpha = ann.opacity;
-
-      if (ann.type === "rect") {
-        const x = (ann.x ?? 0) * s;
-        const y = (ann.y ?? 0) * s;
-        const w = (ann.width ?? 0) * s;
-        const h = (ann.height ?? 0) * s;
-        if (ann.fillColor && ann.fillColor !== "transparent") {
-          ctx.fillStyle = ann.fillColor;
-          ctx.fillRect(x, y, w, h);
-        }
-        if (ann.color && ann.color !== "transparent" && ann.strokeWidth) {
-          ctx.strokeStyle = ann.color;
-          ctx.lineWidth = Math.max(1, ann.strokeWidth * s);
-          ctx.strokeRect(x, y, w, h);
-        }
-      } else if (ann.type === "circle") {
-        const x = (ann.x ?? 0) * s;
-        const y = (ann.y ?? 0) * s;
-        const w = (ann.width ?? 0) * s;
-        const h = (ann.height ?? 0) * s;
-        ctx.beginPath();
-        ctx.ellipse(x + w / 2, y + h / 2, Math.abs(w / 2), Math.abs(h / 2), 0, 0, Math.PI * 2);
-        if (ann.fillColor && ann.fillColor !== "transparent") {
-          ctx.fillStyle = ann.fillColor;
-          ctx.fill();
-        }
-        if (ann.color && ann.color !== "transparent" && ann.strokeWidth) {
-          ctx.strokeStyle = ann.color;
-          ctx.lineWidth = Math.max(1, ann.strokeWidth * s);
-          ctx.stroke();
-        }
-      } else if (ann.type === "line") {
-        const x1 = (ann.startX ?? 0) * s;
-        const y1 = (ann.startY ?? 0) * s;
-        const x2 = (ann.endX ?? 0) * s;
-        const y2 = (ann.endY ?? 0) * s;
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-        ctx.strokeStyle = ann.color || "#000000";
-        ctx.lineWidth = Math.max(1, (ann.strokeWidth || 2) * s);
-        ctx.stroke();
-      } else if (ann.type === "arrow") {
-        const x1 = (ann.startX ?? 0) * s;
-        const y1 = (ann.startY ?? 0) * s;
-        const x2 = (ann.endX ?? 0) * s;
-        const y2 = (ann.endY ?? 0) * s;
-        const headLength = Math.max(10, 14 * s);
-        const angle = Math.atan2(y2 - y1, x2 - x1);
-        ctx.strokeStyle = ann.color || "#000000";
-        ctx.fillStyle = ann.color || "#000000";
-        ctx.lineWidth = Math.max(1, (ann.strokeWidth || 3) * s);
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(x2, y2);
-        ctx.lineTo(x2 - headLength * Math.cos(angle - Math.PI / 6), y2 - headLength * Math.sin(angle - Math.PI / 6));
-        ctx.lineTo(x2 - headLength * Math.cos(angle + Math.PI / 6), y2 - headLength * Math.sin(angle + Math.PI / 6));
-        ctx.closePath();
-        ctx.fill();
-      } else if (ann.type === "stroke" || ann.type === "highlighter") {
-        if (ann.points && ann.points.length > 1) {
-          ctx.beginPath();
-          ctx.moveTo(ann.points[0].x * s, ann.points[0].y * s);
-          for (let i = 1; i < ann.points.length; i++) {
-            ctx.lineTo(ann.points[i].x * s, ann.points[i].y * s);
-          }
-          ctx.strokeStyle = ann.color || (ann.type === "highlighter" ? "rgba(250,204,21,0.4)" : "#000");
-          ctx.lineWidth = Math.max(1, (ann.strokeWidth || (ann.type === "highlighter" ? 18 : 3)) * s);
-          ctx.lineCap = "round";
-          ctx.lineJoin = "round";
-          ctx.stroke();
-        }
-      } else if (ann.type === "text" && ann.text) {
-        const x = (ann.x ?? 0) * s;
-        const y = (ann.y ?? 0) * s;
-        const fs = (ann.fontSize || 18) * s;
-        ctx.font = `${fs}px sans-serif`;
-        ctx.fillStyle = ann.color || "#000";
-        ctx.textBaseline = "top";
-        ctx.fillText(ann.text, x, y);
-      } else if (ann.type === "redact") {
-        const x = (ann.x ?? 0) * s;
-        const y = (ann.y ?? 0) * s;
-        const w = (ann.width ?? 0) * s;
-        const h = (ann.height ?? 0) * s;
-        ctx.fillStyle = "#000000";
-        ctx.fillRect(x, y, w, h);
-      } else if (ann.type === "image" && ann.imageEl) {
-        const x = (ann.x ?? 0) * s;
-        const y = (ann.y ?? 0) * s;
-        const w = (ann.width ?? 40) * s;
-        const h = (ann.height ?? 30) * s;
+      if (textLayerEl) {
+        textLayerEl.style.width = `${Math.round(pageDims.width * targetScale)}px`;
+        textLayerEl.style.height = `${Math.round(pageDims.height * targetScale)}px`;
+        textLayerEl.style.transform = "";
         try {
-          ctx.drawImage(ann.imageEl, x, y, w, h);
+          await targetHandle.renderTextLayer(page, targetScale, textLayerEl);
+          if (token === renderToken) {
+            renderedTextScale = targetScale;
+          }
         } catch {}
-      } else if (ann.rects && ann.rects.length > 0) {
-        if (ann.type === "underline") {
-          ctx.strokeStyle = ann.color || "#dc2626";
-          ctx.lineWidth = Math.max(1.5, (ann.strokeWidth || 2) * s);
-          ctx.beginPath();
-          for (const r of ann.rects) {
-            const ly = (r.y + r.height - 1) * s;
-            ctx.moveTo(r.x * s, ly);
-            ctx.lineTo((r.x + r.width) * s, ly);
+      }
+
+      const linkKey = `${targetHandle.path}_${page}`;
+      if (linksLoadedForKey !== linkKey) {
+        try {
+          const loadedLinks = await targetHandle.getPageLinks(page, 1.0);
+          if (handle === targetHandle) {
+            links = loadedLinks;
+            linksLoadedForKey = linkKey;
           }
-          ctx.stroke();
-        } else if (ann.type === "strike") {
-          ctx.strokeStyle = ann.color || "#dc2626";
-          ctx.lineWidth = Math.max(1.5, (ann.strokeWidth || 2) * s);
-          ctx.beginPath();
-          for (const r of ann.rects) {
-            const ly = (r.y + r.height / 2) * s;
-            ctx.moveTo(r.x * s, ly);
-            ctx.lineTo((r.x + r.width) * s, ly);
-          }
-          ctx.stroke();
-        } else if (ann.type === "highlighter") {
-          ctx.fillStyle = ann.fillColor || ann.color || "rgba(250, 204, 21, 0.45)";
-          for (const r of ann.rects) {
-            ctx.fillRect(r.x * s, r.y * s, r.width * s, r.height * s);
-          }
+        } catch {
+          if (handle === targetHandle) links = [];
         }
       }
-      ctx.restore();
+    } catch (e) {
+      console.error(`Error rendering continuous page ${page}:`, e);
+    } finally {
+      isRenderingInFlight = false;
+      if (pendingRenderScale !== null && isVisible && canvasEl) {
+        pendingRenderScale = null;
+        if (Math.abs(renderedScale - scale) > 0.001) {
+          runSerializedRender(scale);
+        }
+      }
     }
+  }
+
+  // Keep text layer visually aligned during the 70ms zoom debounce
+  $: textLayerTransformStyle =
+    renderedTextScale > 0 && Math.abs(scale - renderedTextScale) > 0.001
+      ? `width: ${Math.round(pageDims.width * renderedTextScale)}px; height: ${Math.round(pageDims.height * renderedTextScale)}px; transform: scale(${scale / renderedTextScale}); transform-origin: 0 0;`
+      : `width: ${pagePixelWidth}px; height: ${pagePixelHeight}px;`;
+
+  function redrawPassiveOverlay(
+    node: HTMLCanvasElement | null = overlayEl,
+    w: number = pagePixelWidth,
+    h: number = pagePixelHeight,
+    dims: { width: number; height: number } = pageDims,
+    list: Annotation[] = annotations,
+    active: boolean = isCurrentPage,
+    visible: boolean = isVisible,
+    s: number = scale
+  ) {
+    if (!node || active || !visible || w <= 0 || h <= 0 || dims.width <= 0 || dims.height <= 0) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.max(1, Math.round(w * dpr));
+    const targetH = Math.max(1, Math.round(h * dpr));
+
+    if (node.width !== targetW || node.height !== targetH) {
+      node.width = targetW;
+      node.height = targetH;
+    }
+
+    const ctx = node.getContext("2d");
+    if (!ctx) return;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, targetW, targetH);
+
+    if (!list || list.length === 0) return;
+
+    const sx = targetW / dims.width;
+    const sy = targetH / dims.height;
+    ctx.setTransform(sx, 0, 0, sy, 0, 0);
+
+    for (const ann of list) {
+      drawSingleAnnotation(ctx, ann, s, defaultHighlighterColors, () => {
+        redrawPassiveOverlay();
+      });
+    }
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+
+  interface PassiveOverlayParams {
+    width: number;
+    height: number;
+    pdfWidth: number;
+    pdfHeight: number;
+    isCurrentPage: boolean;
+    isVisible: boolean;
+    scale: number;
+    annotations: Annotation[];
+  }
+
+  function syncPassiveOverlay(node: HTMLCanvasElement, params: PassiveOverlayParams) {
+    const apply = (p: PassiveOverlayParams) => {
+      redrawPassiveOverlay(
+        node,
+        p.width,
+        p.height,
+        { width: p.pdfWidth, height: p.pdfHeight },
+        p.annotations,
+        p.isCurrentPage,
+        p.isVisible,
+        p.scale
+      );
+    };
+    apply(params);
+    return {
+      update(next: PassiveOverlayParams) {
+        apply(next);
+      },
+    };
   }
 </script>
 
@@ -266,7 +285,7 @@
 <div
   id="continuous-page-{page}"
   data-page={page}
-  class="relative mb-3 flex flex-col items-center transition-all w-fit rounded-xl p-2 {isCurrentPage ? 'ring-2 ring-indigo-500/80 bg-indigo-50/25 dark:bg-indigo-950/25 shadow-md' : 'hover:ring-1 hover:ring-indigo-400/40 cursor-pointer'}"
+  class="relative mb-3 flex flex-col items-center transition-colors w-fit rounded-xl p-2 {isCurrentPage ? 'ring-2 ring-indigo-500/80 bg-indigo-50/25 dark:bg-indigo-950/25 shadow-md' : 'hover:ring-1 hover:ring-indigo-400/40 cursor-pointer'}"
   style="width: {pagePixelWidth + 16}px; min-width: {pagePixelWidth + 16}px;"
   on:mousedown={(e) => {
     if (e.button === 1) return;
@@ -295,14 +314,20 @@
   <!-- Page Viewport Container -->
   <div
     id="continuous-page-viewport-{page}"
+    data-pdf-width={pageDims.width}
+    data-pdf-height={pageDims.height}
     class="relative rounded bg-white shadow-xl overflow-hidden"
     style="width: {pagePixelWidth}px; height: {pagePixelHeight}px; min-width: {pagePixelWidth}px; min-height: {pagePixelHeight}px;"
   >
     {#if isVisible}
-      <canvas bind:this={canvasEl} class="block rounded bg-white"></canvas>
+      <canvas bind:this={canvasEl} class="block w-full h-full rounded bg-white"></canvas>
 
       <!-- Text Layer -->
-      <div bind:this={textLayerEl} class="textLayer absolute inset-0 select-text"></div>
+      <div
+        bind:this={textLayerEl}
+        class="textLayer absolute left-0 top-0 select-text"
+        style={textLayerTransformStyle}
+      ></div>
 
       <!-- Clickable Links -->
       <div class="absolute inset-0 pointer-events-none">
@@ -310,7 +335,7 @@
           <button
             type="button"
             class="absolute pointer-events-auto cursor-pointer rounded-xs bg-indigo-500/10 hover:bg-indigo-500/25 transition-colors border border-transparent hover:border-indigo-500/40"
-            style="left: {link.rect[0]}px; top: {link.rect[1]}px; width: {link.rect[2] - link.rect[0]}px; height: {link.rect[3] - link.rect[1]}px;"
+            style="left: {link.rect[0] * scale}px; top: {link.rect[1] * scale}px; width: {(link.rect[2] - link.rect[0]) * scale}px; height: {(link.rect[3] - link.rect[1]) * scale}px;"
             title={link.url ? link.url : link.destPage ? `Sayfa ${link.destPage}'e git` : 'Bağlantı'}
             on:click|stopPropagation={() => onLinkClick(link)}
           ></button>
@@ -320,12 +345,22 @@
       <!-- Overlay Canvas for passive annotations when not active -->
       <canvas
         bind:this={overlayEl}
-        class="absolute inset-0 pointer-events-none {isCurrentPage ? 'hidden' : ''}"
+        use:syncPassiveOverlay={{
+          width: pagePixelWidth,
+          height: pagePixelHeight,
+          pdfWidth: pageDims.width,
+          pdfHeight: pageDims.height,
+          isCurrentPage,
+          isVisible,
+          scale,
+          annotations,
+        }}
+        class="absolute inset-0 w-full h-full pointer-events-none {isCurrentPage ? 'hidden' : ''}"
       ></canvas>
 
       <!-- Interactive slot for active page -->
       {#if isCurrentPage}
-        <slot {pagePixelWidth} {pagePixelHeight} />
+        <slot {pagePixelWidth} {pagePixelHeight} {pageDims} />
       {/if}
     {:else}
       <!-- Virtual Windowing Skeleton Placeholder -->

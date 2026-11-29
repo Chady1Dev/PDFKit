@@ -72,6 +72,12 @@ pub struct CompareOptions {
     /// Minimum similarity score (0.0..1.0) required to pair two pages. Default: 0.28.
     #[serde(default = "default_min_page_similarity")]
     pub min_page_similarity: f64,
+    /// Optional password for the left (reference) PDF if encrypted.
+    #[serde(default)]
+    pub left_password: Option<String>,
+    /// Optional password for the right (compared) PDF if encrypted.
+    #[serde(default)]
+    pub right_password: Option<String>,
 }
 
 fn default_visual_tolerance() -> u8 {
@@ -90,6 +96,8 @@ impl Default for CompareOptions {
             visual_tolerance: 24,
             ignore_antialiasing: true,
             min_page_similarity: 0.28,
+            left_password: None,
+            right_password: None,
         }
     }
 }

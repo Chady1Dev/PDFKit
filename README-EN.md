@@ -17,8 +17,8 @@
 
 <br/>
 
-[📥 Windows Installer (.exe)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.0.1/PDFkit_1.0.1_x64-setup.exe) • 
-[🏢 Enterprise Deployment Package (.msi)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.0.1/PDFkit_1.0.1_x64_tr-TR.msi) • 
+[📥 Windows Installer (.exe)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.1.0/PDFkit_1.1.0_x64-setup.exe) • 
+[🏢 Enterprise Deployment Package (.msi)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.1.0/PDFkit_1.1.0_x64_tr-TR.msi) • 
 [📖 Technical Documentation](DOCUMENTATION.md)
 
 </div>
@@ -66,6 +66,10 @@ In everyday document workflows, users are typically forced to choose between two
 | Watermark removal | ✅ | ❌ Paid version only | ❌ |
 | PDF → Word / Excel / PowerPoint | ✅ *(Python required for Word and PPTx)* | ❌ Paid version only | ❌ |
 | Document layout preservation | ✅ | ✅ | ⚠️ Opens as vector drawing, layout may drift |
+| PDF Comparison (text + visual + report) | ✅ | ❌ Paid version only | ❌ |
+| E-Signature / Seal Verification (PAdES) | ✅ | ✅ | ⚠️ Limited |
+| Metadata & Hidden Data Sanitizer | ✅ | ❌ Paid version only | ❌ |
+| Inline Encrypted PDF Unlock & Ctrl+K Palette | ✅ | ✅ | ⚠️ Partial |
 
 ---
 
@@ -93,7 +97,9 @@ Dual-column text flow heuristics, advanced table reconstruction, and full Unicod
 - **Page Management:** Drag-and-drop page reordering, rotating, deleting, splitting, and merging.
 - **Content Editing:** Add text, shapes, highlights, and handwritten signatures.
 - **Form Filling:** Detect AcroForm fields and fill them out with full Turkish character support.
-- **Security:** AES-256 encryption; restrict printing, copying, and modification permissions.
+- **Security & Enterprise Suite:** AES-256 encryption & permission controls, inline in-memory password unlock in Editor & Compare views, **PAdES E-Signature / Digital Seal** certificate & `/ByteRange` verification, and one-click **Metadata & Hidden Data Sanitizer**.
+- **PDF Comparison:** Side-by-side text, pixel, and structural comparison with offline HTML/CSV/JSON report export.
+- **Quick Command Palette (`Ctrl + K`):** Instant keyboard access to page jumping, tool switching, dark mode, and recent files.
 - **Compression:** Lossless and balanced compression profiles.
 - **Direct Printing:** Hardware-accelerated direct communication with Windows printer drivers.
 
@@ -111,10 +117,10 @@ PDFkit is delivered as an `.msi` package ready for centralized deployment via Ac
 
 ```powershell
 # Silent unattended installation
-msiexec.exe /i "PDFkit_1.0.1_x64_tr-TR.msi" /qn /norestart
+msiexec.exe /i "PDFkit_1.1.0_x64_tr-TR.msi" /qn /norestart
 
 # Silent uninstall
-msiexec.exe /x "PDFkit_1.0.1_x64_tr-TR.msi" /qn /norestart
+msiexec.exe /x "PDFkit_1.1.0_x64_tr-TR.msi" /qn /norestart
 ```
 For detailed guidance, refer to [DOCUMENTATION.md](DOCUMENTATION.md).
 

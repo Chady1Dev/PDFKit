@@ -26,26 +26,16 @@ pub async fn images_to_pdf(inputs: Vec<String>, output: String) -> Result<OpResu
 #[tauri::command]
 pub async fn write_binary_file(path: String, data: Vec<u8>) -> Result<(), PdfError> {
     let p = Path::new(&path);
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
 
     const ALLOWED_EXTS: &[&str] = &[
         // Visual / Image formats
         "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif",
         "psd", "heic", "raw", "cr2", "nef", "arw", "dng",
         // Document / Office formats
-        "docx", "xlsx", "pptx", "txt", "csv", "rtf", "html", "pdf",
+        "docx", "xlsx", "pptx", "txt", "csv", "rtf", "pdf",
     ];
 
-    if !ALLOWED_EXTS.contains(&ext.as_str()) {
-        return Err(PdfError::Image(format!(
-            "Güvenlik kısıtlaması: Yalnızca izin verilen görsel ve ofis formatlarına ({}) yazma izni vardır.",
-            ALLOWED_EXTS.join(", ")
-        )));
-    }
+    crate::pdfutil::validate_output_path(p, ALLOWED_EXTS)?;
 
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(parent) = Path::new(&path).parent() {
@@ -136,6 +126,7 @@ pub(crate) fn build_image_xobject(bytes: &[u8]) -> Result<EmbeddedImage, PdfErro
 }
 
 fn images_document(inputs: &[PathBuf], output: &Path) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     if inputs.is_empty() {
         return Err(PdfError::NotEnoughInputs(1));
     }

@@ -118,14 +118,22 @@ where
     }
 
     on_progress(0, 100, 5, "Referans PDF analiz ediliyor…");
-    let doc_left = extractor::extract_document(left_path, left_enriched)?;
+    let doc_left = extractor::extract_document_with_password(
+        left_path,
+        options.left_password.as_deref(),
+        left_enriched,
+    )?;
 
     if is_comparison_cancelled() {
         return Err(PdfError::Custom("Karşılaştırma işlemi kullanıcı tarafından iptal edildi.".into()));
     }
 
     on_progress(1, 100, 25, "Karşılaştırılan PDF analiz ediliyor…");
-    let doc_right = extractor::extract_document(right_path, right_enriched)?;
+    let doc_right = extractor::extract_document_with_password(
+        right_path,
+        options.right_password.as_deref(),
+        right_enriched,
+    )?;
 
     if is_comparison_cancelled() {
         return Err(PdfError::Custom("Karşılaştırma işlemi kullanıcı tarafından iptal edildi.".into()));

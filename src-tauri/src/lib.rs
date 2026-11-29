@@ -65,6 +65,10 @@ pub fn run() {
             // Phase 2 — advanced
             commands::security::encrypt_pdf,
             commands::security::decrypt_pdf,
+            commands::security::decrypt_pdf_to_bytes,
+            commands::security::verify_pdf_signatures,
+            commands::security::inspect_pdf_metadata,
+            commands::security::sanitize_pdf,
             commands::annotate::add_watermark,
             commands::annotate::remove_watermark,
             commands::annotate::remove_watermark_bytes,

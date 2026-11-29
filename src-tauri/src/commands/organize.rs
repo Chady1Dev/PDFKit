@@ -42,6 +42,7 @@ fn organize_document(
     pages: &[OrganizePage],
     output: &Path,
 ) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     if pages.is_empty() {
         return Err(PdfError::EmptyOutput);
     }

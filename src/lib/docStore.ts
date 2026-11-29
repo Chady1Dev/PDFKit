@@ -1,7 +1,8 @@
 import { writable, get } from "svelte/store";
 import { openPdf, type PdfDocHandle } from "./pdf";
-import { baseName, loadEditorDocument } from "./api";
+import { baseName, getPdfInfo, loadEditorDocument } from "./api";
 import { addRecentFile } from "./recentFiles";
+import { unlockPdfWithPrompt } from "./passwordPromptStore";
 
 export interface Annotation {
   id: string;
@@ -39,6 +40,8 @@ export interface OpenDocument {
   annotations: Record<number, Annotation[]>;
   hasUnsavedChanges: boolean;
   cleanPdfBytes?: Uint8Array;
+  decryptedBytes?: Uint8Array;
+  unlockedPassword?: string;
 }
 
 export const openDocs = writable<OpenDocument[]>([]);
@@ -102,15 +105,49 @@ export async function openPdfDocument(path: string, forceReload = false): Promis
       }
 
       let handle: PdfDocHandle;
-      if (customBytes && customBytes.length > 0) {
-        try {
-          handle = await openPdf(path, customBytes);
-        } catch (e) {
-          console.warn("clean_pdf_bytes could not be loaded, using original file directly:", e);
-          handle = await openPdf(path);
+      let decryptedBytes: Uint8Array | undefined = undefined;
+      let unlockedPassword: string | undefined = undefined;
+
+      let isEncrypted = false;
+      try {
+        const info = await getPdfInfo(path);
+        isEncrypted = Boolean(info.encrypted);
+      } catch {}
+
+      if (isEncrypted && (!customBytes || customBytes.length === 0)) {
+        const unlocked = await unlockPdfWithPrompt(path);
+        if (!unlocked) {
+          return "";
         }
+        decryptedBytes = unlocked.bytes;
+        unlockedPassword = unlocked.password;
+        handle = await openPdf(path, decryptedBytes);
       } else {
-        handle = await openPdf(path);
+        try {
+          if (customBytes && customBytes.length > 0) {
+            try {
+              handle = await openPdf(path, customBytes);
+            } catch (e) {
+              console.warn("clean_pdf_bytes could not be loaded, using original file directly:", e);
+              handle = await openPdf(path);
+            }
+          } else {
+            handle = await openPdf(path);
+          }
+        } catch (openErr: any) {
+          const msg = String(openErr || "").toLowerCase();
+          if (openErr?.name === "PasswordException" || msg.includes("password") || msg.includes("encrypted")) {
+            const unlocked = await unlockPdfWithPrompt(path);
+            if (!unlocked) {
+              return "";
+            }
+            decryptedBytes = unlocked.bytes;
+            unlockedPassword = unlocked.password;
+            handle = await openPdf(path, decryptedBytes);
+          } else {
+            throw openErr;
+          }
+        }
       }
 
       const id = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -124,6 +161,8 @@ export async function openPdfDocument(path: string, forceReload = false): Promis
         scale: 1.5,
         annotations: loadedAnnotations,
         hasUnsavedChanges: false,
+        ...(decryptedBytes ? { decryptedBytes } : {}),
+        ...(unlockedPassword !== undefined ? { unlockedPassword } : {}),
       };
 
       openDocs.update((docs) => {
@@ -212,7 +251,11 @@ export function clearDocumentCleanBytes(docId: string) {
 /** Clears the unsaved changes flag (e.g. after successful save). */
 export function markDocumentSaved(docId: string) {
   openDocs.update((docs) =>
-    docs.map((d) => (d.id === docId ? { ...d, hasUnsavedChanges: false, cleanPdfBytes: undefined } : d))
+    docs.map((d) =>
+      d.id === docId
+        ? { ...d, hasUnsavedChanges: false, cleanPdfBytes: undefined, decryptedBytes: undefined }
+        : d
+    )
   );
 }
 

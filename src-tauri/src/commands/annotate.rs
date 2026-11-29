@@ -181,17 +181,7 @@ pub async fn remove_watermark_bytes(
 pub async fn write_pdf_bytes(path: String, data: Vec<u8>) -> Result<OpResult, PdfError> {
     tauri::async_runtime::spawn_blocking(move || {
         let p = Path::new(&path);
-        let ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        if ext != "pdf" {
-            return Err(PdfError::Custom(
-                "Güvenlik kısıtlaması: Yalnızca .pdf uzantılı dosyalara yazma izni vardır.".to_string(),
-            ));
-        }
+        crate::pdfutil::validate_output_path(p, &["pdf"])?;
 
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -257,6 +247,7 @@ pub fn remove_watermark_doc(
     target_text: Option<&str>,
     zones: Option<&WatermarkZones>,
 ) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     let mut doc = Document::load(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);
@@ -1728,6 +1719,7 @@ pub fn apply_page_numbers(
     font_size: f64,
     margin: f64,
 ) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     let mut doc = Document::load(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);
@@ -1790,6 +1782,7 @@ fn annotate<F>(
 where
     F: FnMut(&mut Document, lopdf::ObjectId, u32, u32) -> Result<Vec<u8>, PdfError>,
 {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     let mut doc = Document::load(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);
@@ -1888,6 +1881,7 @@ pub fn apply_overlays(
     overlays: Vec<PageOverlay>,
     editor_data: Option<String>,
 ) -> Result<OpResult, PdfError> {
+    crate::pdfutil::validate_output_path(output, &["pdf"])?;
     let is_in_place = input_bytes.is_none()
         && (input == output
             || std::fs::canonicalize(input).ok() == std::fs::canonicalize(output).ok());

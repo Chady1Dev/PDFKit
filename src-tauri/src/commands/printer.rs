@@ -342,7 +342,7 @@ pub async fn direct_print_pages(payload: DirectPrintPayload) -> Result<(), PdfEr
             let printable_w = (page_w - ml - mr).max(100.0);
             let printable_h = (page_h - mt - mb).max(100.0);
 
-            let copies = payload.copies.max(1);
+            let copies = payload.copies.clamp(1, 100);
 
             for _copy in 0..copies {
                 for png_bytes in &payload.page_pngs {
@@ -357,12 +357,16 @@ pub async fn direct_print_pages(payload: DirectPrintPayload) -> Result<(), PdfEr
                     };
 
                     let (img_w, img_h) = img_rgba.dimensions();
-                    if img_w == 0 || img_h == 0 {
-                        continue;
+                    if img_w == 0 || img_h == 0 || img_w > 16384 || img_h > 16384 {
+                        EndDoc(hdc);
+                        DeleteDC(hdc);
+                        return Err(PdfError::Custom(
+                            "Baskı sayfası boyutu izin verilen sınırı (16384px) aşıyor.".into(),
+                        ));
                     }
 
                     // Convert RGBA to 32-bit BGRA for StretchDIBits
-                    let mut bgra = Vec::with_capacity((img_w * img_h * 4) as usize);
+                    let mut bgra = Vec::with_capacity((img_w as usize) * (img_h as usize) * 4);
                     for pixel in img_rgba.chunks_exact_mut(4) {
                         let r = pixel[0];
                         let g = pixel[1];

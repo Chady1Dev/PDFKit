@@ -1,24 +1,30 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import { get } from "svelte/store";
   import { open, save } from "@tauri-apps/plugin-dialog";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
     MousePointer, Type, PenLine, Highlighter, Square, Circle,
-    ArrowUpRight, Minus, ShieldAlert, FileSignature, Undo2, Redo2,
-    Trash2, ZoomIn, ZoomOut, Save, ChevronLeft,
-    ChevronRight, Check, X, Plus, FileText, PanelLeftClose, PanelLeftOpen,
+    ArrowUpRight, Minus, ShieldAlert, ShieldCheck, FileSignature, Undo2, Redo2,
+    Trash2, ZoomIn, ZoomOut, Save,
+    Check, X, Plus, FileText, PanelLeftClose, PanelLeftOpen,
     Eraser, Sparkles, ChevronDown, ChevronUp, Printer, Search, Stamp,
-    Maximize, Layers, Underline, Strikethrough, Copy
+    Maximize, Layers, Underline, Strikethrough
   } from "@lucide/svelte";
   import FileDropzone from "../components/FileDropzone.svelte";
   import ActionButton from "../components/ActionButton.svelte";
   import SignaturePadModal from "../components/SignaturePadModal.svelte";
+  import SignatureBadgeModal from "../components/SignatureBadgeModal.svelte";
   import ConfirmModal from "../components/ConfirmModal.svelte";
   import SidebarPageThumb from "../components/SidebarPageThumb.svelte";
   import ContinuousPage from "../components/ContinuousPage.svelte";
   import PrintModal from "../components/PrintModal.svelte";
   import ExportConvertModal from "../components/ExportConvertModal.svelte";
   import PdfSearchBar, { type SearchMatch } from "../components/PdfSearchBar.svelte";
+  import EditorReadingBar from "../components/editor/EditorReadingBar.svelte";
+  import EditorTextSelectionBar from "../components/editor/EditorTextSelectionBar.svelte";
+  import RemoveWatermarkModal from "../components/editor/RemoveWatermarkModal.svelte";
+  import AutoScrollCompass from "../components/editor/AutoScrollCompass.svelte";
   import {
     openDocs, activeDocId, openPdfDocument, closePdfDocument,
     setPageAnnotations, markDocumentSaved, markDocumentModified, updateDocPage, updateDocScale,
@@ -26,13 +32,24 @@
   } from "../docStore";
   import {
     stampPageOverlays, removeWatermark, cleanWatermarkBytes, writePdfBytes,
-    fillForm, baseName, type PageOverlayPayload
+    fillForm, verifyPdfSignatures, baseName, type PageOverlayPayload,
+    type SignatureVerificationResult
   } from "../api";
   import { openPdf, type PdfLink, type PdfFormField } from "../pdf";
   import { renderArrow, drawSingleAnnotation } from "../editor/render";
-  import { calculateAnnotationsBoundingBox } from "../editor/geometry";
+  import {
+    calculateAnnotationsBoundingBox,
+    isDarkColor,
+    getAnnotationBounds,
+    getDistanceToAnnotationEdge,
+    findHitAnnotation,
+    getResizeHandles,
+    findHitResizeHandle,
+    type ResizeHandleType,
+    type ResizeHandle
+  } from "../editor/geometry";
 
-  import { pushToast, pendingFiles } from "../stores";
+  import { pushToast, pendingFiles, pendingPageJump, pendingOpenSearch } from "../stores";
 
   import { logActivity } from "../activityStore";
 
@@ -87,6 +104,9 @@
   let busy = false;
   let showSidebar = true;
   let showSignatureModal = false;
+  let showSignatureBadgeModal = false;
+  let signatureResult: SignatureVerificationResult | null = null;
+  let signatureVerifiedDocKey = "";
   let showExportConvertModal = false;
   let showPrintModal = false;
   let showSearchBar = false;
@@ -143,17 +163,6 @@
     activeShapeTool = shape;
     currentTool = shape;
     showShapeMenu = false;
-  }
-
-  function isDarkColor(hex: string): boolean {
-    if (!hex || hex === "transparent") return false;
-    const c = hex.replace("#", "");
-    if (c.length !== 6) return false;
-    const r = parseInt(c.substring(0, 2), 16);
-    const g = parseInt(c.substring(2, 4), 16);
-    const b = parseInt(c.substring(4, 6), 16);
-    const yiq = (r * 299 + g * 587 + b * 114) / 1000;
-    return yiq < 140;
   }
 
   $: stylePopoverTitle = (() => {
@@ -313,8 +322,9 @@
     const pageList = [...(activeDoc.annotations[activeDoc.currentPage] || [])];
     const offset = 24 * pasteOffsetCount;
 
-    const maxW = (overlayCanvas?.width || 1200) / (activeDoc.scale || 1.5);
-    const maxH = (overlayCanvas?.height || 1600) / (activeDoc.scale || 1.5);
+    const maxDims = getPagePdfDims(activeDoc.currentPage);
+    const maxW = maxDims.width;
+    const maxH = maxDims.height;
 
     const pastedItems: Annotation[] = annotationClipboard.map((orig) => {
       const copy: Annotation = JSON.parse(JSON.stringify(orig));
@@ -435,7 +445,7 @@
         if (it.points) it.points.forEach((p) => (p.y += shiftY));
       }
     } else if (placement === "bottom") {
-      const pageH = (overlayCanvas?.height || 1000) / (activeDoc.scale || 1.5);
+      const pageH = getPagePdfDims(targetPage).height;
       let maxY = -Infinity;
       for (const it of itemsToMove) {
         const y = (it.y ?? 0) + (it.height ?? 0);
@@ -487,15 +497,27 @@
     return closestPage;
   }
 
+  function getPagePdfDims(page: number): { width: number; height: number } {
+    const viewportEl = document.getElementById(`continuous-page-viewport-${page}`);
+    if (viewportEl) {
+      const w = Number(viewportEl.getAttribute("data-pdf-width"));
+      const h = Number(viewportEl.getAttribute("data-pdf-height"));
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+        return { width: w, height: h };
+      }
+    }
+    return { width: 595, height: 842 };
+  }
+
   function getPagePos(e: MouseEvent, page: number): { x: number; y: number } | null {
     if (!activeDoc) return null;
     const viewportEl = document.getElementById(`continuous-page-viewport-${page}`);
     if (!viewportEl) return null;
     const rect = viewportEl.getBoundingClientRect();
-    const s = activeDoc.scale || 1.5;
+    const dims = getPagePdfDims(page);
     return {
-      x: (e.clientX - rect.left) / s,
-      y: (e.clientY - rect.top) / s,
+      x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * dims.width,
+      y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * dims.height,
     };
   }
 
@@ -545,7 +567,6 @@
 
   function applyDragMove(clientX: number, clientY: number, targetPage: number) {
     if (!activeDoc || dragInitialSnapshots.length === 0) return;
-    const s = activeDoc.scale || 1.5;
 
     const sourceEl = document.getElementById(`continuous-page-viewport-${dragSourcePage}`);
     const targetEl = document.getElementById(`continuous-page-viewport-${targetPage}`);
@@ -553,12 +574,16 @@
 
     const sourceRect = sourceEl.getBoundingClientRect();
     const targetRect = targetEl.getBoundingClientRect();
+    const targetDims = getPagePdfDims(targetPage);
 
-    const mouseDeltaX = (clientX - dragStartClientX) / s;
-    const mouseDeltaY = (clientY - dragStartClientY) / s;
+    const scaleX = targetDims.width / Math.max(1, targetRect.width);
+    const scaleY = targetDims.height / Math.max(1, targetRect.height);
 
-    const pageDeltaX = (sourceRect.left - targetRect.left) / s;
-    const pageDeltaY = (sourceRect.top - targetRect.top) / s;
+    const mouseDeltaX = (clientX - dragStartClientX) * scaleX;
+    const mouseDeltaY = (clientY - dragStartClientY) * scaleY;
+
+    const pageDeltaX = (sourceRect.left - targetRect.left) * scaleX;
+    const pageDeltaY = (sourceRect.top - targetRect.top) * scaleY;
 
     const totalShiftX = mouseDeltaX + pageDeltaX;
     const totalShiftY = mouseDeltaY + pageDeltaY;
@@ -801,15 +826,6 @@
   let didMoveItem = false;
 
   // 8-Point Reference Resize Handle System (matches reference UI)
-  type ResizeHandleType = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
-
-  interface ResizeHandle {
-    type: ResizeHandleType;
-    x: number;
-    y: number;
-    cursor: string;
-  }
-
   let hoverResizeHandle: ResizeHandle | null = null;
   let activeResizeHandle: ResizeHandleType | null = null;
   let isResizingItem = false;
@@ -817,40 +833,6 @@
   let resizeStartPos = { x: 0, y: 0 };
   let resizeInitialBounds: { x: number; y: number; width: number; height: number } | null = null;
   let resizeInitialSnapshot: Annotation[] | null = null;
-
-  function getResizeHandles(bounds: { x: number; y: number; width: number; height: number }): ResizeHandle[] {
-    const { x, y, width, height } = bounds;
-    const midX = x + width / 2;
-    const midY = y + height / 2;
-    const right = x + width;
-    const bottom = y + height;
-
-    return [
-      { type: "nw", x, y, cursor: "nwse-resize" },
-      { type: "n", x: midX, y, cursor: "ns-resize" },
-      { type: "ne", x: right, y, cursor: "nesw-resize" },
-      { type: "e", x: right, y: midY, cursor: "ew-resize" },
-      { type: "se", x: right, y: bottom, cursor: "nwse-resize" },
-      { type: "s", x: midX, y: bottom, cursor: "ns-resize" },
-      { type: "sw", x, y: bottom, cursor: "nesw-resize" },
-      { type: "w", x, y: midY, cursor: "ew-resize" },
-    ];
-  }
-
-  function findHitResizeHandle(
-    pos: { x: number; y: number },
-    bounds: { x: number; y: number; width: number; height: number },
-    scale: number
-  ): ResizeHandle | null {
-    const handles = getResizeHandles(bounds);
-    const tolerance = 9 / scale;
-    for (const h of handles) {
-      if (Math.hypot(pos.x - h.x, pos.y - h.y) <= tolerance) {
-        return h;
-      }
-    }
-    return null;
-  }
 
   // Live sidebar thumbnail synchronization versions
   let docVersion = 0;
@@ -1080,6 +1062,8 @@
     window.removeEventListener("mouseup", onWindowMouseUp);
     if (pageChangeBadgeTimer) clearTimeout(pageChangeBadgeTimer);
     if (pageTransitionTimer) clearTimeout(pageTransitionTimer);
+    if (zoomScrollLockTimer) clearTimeout(zoomScrollLockTimer);
+    if (programmaticScrollTimer) clearTimeout(programmaticScrollTimer);
   });
 
   $: canvasCursor = (() => {
@@ -1166,57 +1150,105 @@
   const penColors = ["#9333ea", "#0f172a", "#2563eb", "#dc2626", "#16a34a"];
   const highlighterColors = ["rgba(250, 204, 21, 0.45)", "rgba(74, 222, 128, 0.45)", "rgba(56, 189, 248, 0.45)", "rgba(244, 114, 182, 0.45)"];
 
-  // Whenever activeDoc or activeDoc.currentPage or activeDoc.scale changes, re-render
+  // Whenever activeDoc or activeDoc.currentPage changes, sync fallback canvas if any
   let renderedDocId: string | null = null;
   let renderedPage = 0;
-  let renderedScale = 0;
 
   $: if (activeDoc) {
-    if (
-      activeDoc.id !== renderedDocId ||
-      activeDoc.currentPage !== renderedPage ||
-      activeDoc.scale !== renderedScale
-    ) {
+    if (activeDoc.id !== renderedDocId || activeDoc.currentPage !== renderedPage) {
       renderedDocId = activeDoc.id;
       renderedPage = activeDoc.currentPage;
-      renderedScale = activeDoc.scale;
       tick().then(renderCurrentPage);
     }
   }
 
-  $: if (activeDoc && activeDoc.scale !== undefined && overlayCanvas) {
-    const _s = activeDoc.scale;
-    const _p = activeDoc.currentPage;
+  interface ActiveOverlayActionParams {
+    width: number;
+    height: number;
+    pdfWidth: number;
+    pdfHeight: number;
+    docId: string;
+    page: number;
+    scale: number;
+    annotations: Annotation[];
+    selectedIds: string[];
+    searchMatch: SearchMatch | null;
+    tool: ToolMode;
+  }
+
+  function syncActiveOverlay(node: HTMLCanvasElement, params: ActiveOverlayActionParams) {
+    const apply = (p: ActiveOverlayActionParams) => {
+      overlayCanvas = node;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(1, Math.round(p.width * dpr));
+      const targetH = Math.max(1, Math.round(p.height * dpr));
+      if (node.width !== targetW || node.height !== targetH) {
+        node.width = targetW;
+        node.height = targetH;
+      }
+      overlayCtx = node.getContext("2d");
+      redrawOverlay(p.annotations, { width: p.pdfWidth, height: p.pdfHeight }, node);
+    };
+    apply(params);
+    return {
+      update(next: ActiveOverlayActionParams) {
+        apply(next);
+      },
+    };
+  }
+
+  $: if (activeDoc) {
+    const sigKey = `${activeDoc.id}_${activeDoc.path}`;
+    if (sigKey !== signatureVerifiedDocKey) {
+      signatureVerifiedDocKey = sigKey;
+      signatureResult = null;
+      verifyPdfSignatures(activeDoc.path, activeDoc.unlockedPassword)
+        .then((res) => {
+          if (activeDoc && `${activeDoc.id}_${activeDoc.path}` === sigKey) {
+            signatureResult = res;
+          }
+        })
+        .catch(() => {
+          if (activeDoc && `${activeDoc.id}_${activeDoc.path}` === sigKey) {
+            signatureResult = null;
+          }
+        });
+    }
+  } else {
+    signatureResult = null;
+    signatureVerifiedDocKey = "";
+    showSignatureBadgeModal = false;
+  }
+
+  $: if ($pendingPageJump !== null && activeDoc) {
+    const targetPage = $pendingPageJump;
+    pendingPageJump.set(null);
+    tick().then(() => setPage(targetPage));
+  }
+
+  $: if ($pendingOpenSearch && activeDoc) {
+    pendingOpenSearch.set(false);
     tick().then(() => {
-      requestAnimationFrame(() => {
-        if (overlayCanvas) {
-          overlayCtx = overlayCanvas.getContext("2d");
-          redrawOverlay();
-        }
-      });
+      showSearchBar = true;
     });
   }
 
   let lastLoadedDocId = "";
   let lastLoadedPage = -1;
-  let lastLoadedScale = -1;
 
   $: if (
     activeDoc &&
-    (activeDoc.id !== lastLoadedDocId ||
-      activeDoc.currentPage !== lastLoadedPage ||
-      activeDoc.scale !== lastLoadedScale)
+    (activeDoc.id !== lastLoadedDocId || activeDoc.currentPage !== lastLoadedPage)
   ) {
     lastLoadedDocId = activeDoc.id;
     lastLoadedPage = activeDoc.currentPage;
-    lastLoadedScale = activeDoc.scale;
     loadCurrentPageFormFields();
   }
 
   async function loadCurrentPageFormFields() {
     if (!activeDoc) return;
     try {
-      currentFormFields = await activeDoc.handle.getPageFormFields(activeDoc.currentPage, activeDoc.scale);
+      currentFormFields = await activeDoc.handle.getPageFormFields(activeDoc.currentPage, 1.0);
     } catch {
       currentFormFields = [];
     }
@@ -1403,29 +1435,118 @@
     }
   }
 
+  let zoomScrollLockTimer: ReturnType<typeof setTimeout> | null = null;
+  let zoomApplyToken = 0;
+  let zoomSessionAnchor: {
+    docId: string;
+    page: number;
+    relX: number;
+    relY: number;
+    offsetX: number;
+    offsetY: number;
+    clientX: number;
+    clientY: number;
+    expiresAt: number;
+  } | null = null;
+
+  function getLiveDocScale(docId: string, fallback: number): number {
+    return get(openDocs).find((d) => d.id === docId)?.scale ?? fallback;
+  }
+
+  async function applyZoom(nextScale: number, anchorClientX?: number, anchorClientY?: number) {
+    if (!activeDoc) return;
+    const docId = activeDoc.id;
+    const currentScale = getLiveDocScale(docId, activeDoc.scale);
+    const clamped = Math.round(Math.max(0.3, Math.min(3.5, nextScale)) * 100) / 100;
+    if (Math.abs(clamped - currentScale) < 0.001) return;
+
+    if (!canvasContainer) {
+      updateDocScale(docId, clamped);
+      return;
+    }
+
+    const containerRect = canvasContainer.getBoundingClientRect();
+    const ax = anchorClientX ?? (containerRect.left + containerRect.width / 2);
+    const ay = anchorClientY ?? (containerRect.top + containerRect.height / 2);
+    const now = performance.now();
+
+    let anchor = zoomSessionAnchor;
+    if (
+      anchor &&
+      anchor.docId === docId &&
+      now < anchor.expiresAt &&
+      Math.hypot(ax - anchor.clientX, ay - anchor.clientY) <= 6
+    ) {
+      anchor.expiresAt = now + 180;
+    } else {
+      const anchorPage = getPageUnderCursor(ax, ay) ?? activeDoc.currentPage;
+      const pageEl = document.getElementById(`continuous-page-viewport-${anchorPage}`);
+      if (!pageEl) {
+        zoomSessionAnchor = null;
+        updateDocScale(docId, clamped);
+        return;
+      }
+      const pageRect = pageEl.getBoundingClientRect();
+      anchor = {
+        docId,
+        page: anchorPage,
+        relX: (ax - pageRect.left) / Math.max(1, pageRect.width),
+        relY: (ay - pageRect.top) / Math.max(1, pageRect.height),
+        offsetX: ax - containerRect.left,
+        offsetY: ay - containerRect.top,
+        clientX: ax,
+        clientY: ay,
+        expiresAt: now + 180,
+      };
+      zoomSessionAnchor = anchor;
+    }
+
+    isProgrammaticScrolling = true;
+    if (zoomScrollLockTimer) clearTimeout(zoomScrollLockTimer);
+    zoomScrollLockTimer = setTimeout(() => {
+      isProgrammaticScrolling = false;
+      zoomScrollLockTimer = null;
+    }, 150);
+
+    const myZoomToken = ++zoomApplyToken;
+    updateDocScale(docId, clamped);
+    await tick();
+
+    if (myZoomToken !== zoomApplyToken || !canvasContainer) return;
+
+    const newPageEl = document.getElementById(`continuous-page-viewport-${anchor.page}`);
+    if (!newPageEl) return;
+
+    const newContainerRect = canvasContainer.getBoundingClientRect();
+    const newPageRect = newPageEl.getBoundingClientRect();
+    const targetX = newPageRect.left + anchor.relX * newPageRect.width;
+    const targetY = newPageRect.top + anchor.relY * newPageRect.height;
+
+    canvasContainer.scrollLeft += targetX - (newContainerRect.left + anchor.offsetX);
+    canvasContainer.scrollTop += targetY - (newContainerRect.top + anchor.offsetY);
+  }
+
   function changeZoom(delta: number) {
     if (!activeDoc) return;
-    const next = Math.max(0.5, Math.min(3.0, activeDoc.scale + delta));
-    updateDocScale(activeDoc.id, Math.round(next * 10) / 10);
+    applyZoom(getLiveDocScale(activeDoc.id, activeDoc.scale) + delta);
   }
 
   function resetZoom() {
     if (!activeDoc) return;
-    updateDocScale(activeDoc.id, 1.5);
+    applyZoom(1.5);
     showZoomMenu = false;
   }
 
   async function fitToWidth() {
     if (!activeDoc || !canvasContainer) return;
     const containerW = canvasContainer.clientWidth - 48;
-    let pageW = 595;
+    let pageW = getPagePdfDims(activeDoc.currentPage || 1).width;
     try {
       const dims = await activeDoc.handle.getPageDimensions(activeDoc.currentPage || 1);
       if (dims && dims.width > 0) pageW = dims.width;
     } catch {}
     if (pageW > 0) {
-      const next = Math.max(0.3, Math.min(3.5, containerW / pageW));
-      updateDocScale(activeDoc.id, Math.round(next * 100) / 100);
+      await applyZoom(containerW / pageW);
       showZoomMenu = false;
     }
   }
@@ -1434,8 +1555,9 @@
     if (!activeDoc || !canvasContainer) return;
     const containerW = canvasContainer.clientWidth - 48;
     const containerH = canvasContainer.clientHeight - 80;
-    let pageW = 595;
-    let pageH = 842;
+    const fallbackDims = getPagePdfDims(activeDoc.currentPage || 1);
+    let pageW = fallbackDims.width;
+    let pageH = fallbackDims.height;
     try {
       const dims = await activeDoc.handle.getPageDimensions(activeDoc.currentPage || 1);
       if (dims && dims.width > 0 && dims.height > 0) {
@@ -1446,15 +1568,14 @@
     if (pageW > 0 && pageH > 0) {
       const scaleW = containerW / pageW;
       const scaleH = containerH / pageH;
-      const next = Math.max(0.3, Math.min(3.5, Math.min(scaleW, scaleH)));
-      updateDocScale(activeDoc.id, Math.round(next * 100) / 100);
+      await applyZoom(Math.min(scaleW, scaleH));
       showZoomMenu = false;
     }
   }
 
   function setZoomPreset(val: number) {
     if (!activeDoc) return;
-    updateDocScale(activeDoc.id, val);
+    applyZoom(val);
     showZoomMenu = false;
   }
 
@@ -1481,9 +1602,22 @@
       if (viewLayout === "continuous") {
         document.getElementById(`continuous-page-${link.destPage}`)?.scrollIntoView({ behavior: "smooth" });
       }
-      pushToast({ message: `Sayfa ${link.destPage}'e gidildi`, type: "info" });
+      pushToast(`Sayfa ${link.destPage}'e gidildi`, "info");
     } else if (link.url) {
-      window.open(link.url, "_blank");
+      try {
+        const parsed = new URL(link.url);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          pushToast("Güvenlik koruması: Güvenli olmayan bağlantı engellendi.", "error");
+          return;
+        }
+        navigator.clipboard?.writeText(parsed.href).catch(() => {});
+        pushToast(
+          `Sıfır-Ağ Koruması: Harici bağlantı açılmadı, panoya kopyalandı (${parsed.hostname})`,
+          "info",
+        );
+      } catch {
+        pushToast("Güvenlik koruması: Geçersiz veya güvenli olmayan bağlantı engellendi.", "error");
+      }
     }
   }
 
@@ -1545,21 +1679,23 @@
     const startNode = range.startContainer;
     const pageEl = (startNode instanceof Element ? startNode : startNode.parentElement)?.closest("[data-page]");
     const targetPage = pageEl ? Number(pageEl.getAttribute("data-page")) : activeDoc.currentPage;
-    const pageCanvasEl = pageEl?.querySelector("canvas");
-    const canvasRect = (pageCanvasEl || overlayCanvas)?.getBoundingClientRect();
+    const viewportEl = document.getElementById(`continuous-page-viewport-${targetPage}`);
+    const canvasRect = (viewportEl || overlayCanvas)?.getBoundingClientRect();
     if (!canvasRect) return;
 
-    const s = activeDoc.scale;
+    const dims = getPagePdfDims(targetPage);
+    const scaleX = dims.width / Math.max(1, canvasRect.width);
+    const scaleY = dims.height / Math.max(1, canvasRect.height);
     pushHistory(activeDoc.id, targetPage);
 
     const rectList: { x: number; y: number; width: number; height: number }[] = [];
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 
     for (const cr of clientRects) {
-      const x = (cr.left - canvasRect.left) / s;
-      const y = (cr.top - canvasRect.top) / s;
-      const w = cr.width / s;
-      const h = cr.height / s;
+      const x = (cr.left - canvasRect.left) * scaleX;
+      const y = (cr.top - canvasRect.top) * scaleY;
+      const w = cr.width * scaleX;
+      const h = cr.height * scaleY;
       if (w <= 0 || h <= 0) continue;
       rectList.push({ x, y, width: w, height: h });
       if (x < minX) minX = x;
@@ -1673,182 +1809,15 @@
 
   function getCanvasPos(e: MouseEvent): { x: number; y: number } {
     const rect = overlayCanvas.getBoundingClientRect();
-    const factorX = overlayCanvas.width / rect.width;
-    const factorY = overlayCanvas.height / rect.height;
-    const px = (e.clientX - rect.left) * factorX;
-    const py = (e.clientY - rect.top) * factorY;
-    const s = activeDoc?.scale || 1.0;
+    const dims = getPagePdfDims(activeDoc?.currentPage || 1);
     return {
-      x: px / s,
-      y: py / s,
+      x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * dims.width,
+      y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * dims.height,
     };
   }
 
   let lastMoveX = 0;
   let lastMoveY = 0;
-
-  function distanceToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
-    const l2 = (x2 - x1) ** 2 + (y2 - y1) ** 2;
-    if (l2 === 0) return Math.hypot(px - x1, py - y1);
-    let t = ((px - x1) * (x2 - x1) + (py - y1) * (y2 - y1)) / l2;
-    t = Math.max(0, Math.min(1, t));
-    return Math.hypot(px - (x1 + t * (x2 - x1)), py - (y1 + t * (y2 - y1)));
-  }
-
-  function getAnnotationBounds(item: Annotation): { x: number; y: number; width: number; height: number } | null {
-    if (item.rects && item.rects.length > 0) {
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const r of item.rects) {
-        if (r.x < minX) minX = r.x;
-        if (r.y < minY) minY = r.y;
-        if (r.x + r.width > maxX) maxX = r.x + r.width;
-        if (r.y + r.height > maxY) maxY = r.y + r.height;
-      }
-      return {
-        x: minX,
-        y: minY,
-        width: Math.max(12, maxX - minX),
-        height: Math.max(12, maxY - minY),
-      };
-    }
-    if (item.type === "rect" || item.type === "redact" || item.type === "image" || item.type === "text" || item.type === "circle") {
-      return {
-        x: item.x ?? 0,
-        y: item.y ?? 0,
-        width: item.width ?? 40,
-        height: item.height ?? 30,
-      };
-    }
-    if (item.type === "arrow" || item.type === "line") {
-      const minX = Math.min(item.startX ?? 0, item.endX ?? 0);
-      const minY = Math.min(item.startY ?? 0, item.endY ?? 0);
-      const maxX = Math.max(item.startX ?? 0, item.endX ?? 0);
-      const maxY = Math.max(item.startY ?? 0, item.endY ?? 0);
-      return {
-        x: minX,
-        y: minY,
-        width: Math.max(12, maxX - minX),
-        height: Math.max(12, maxY - minY),
-      };
-    }
-    if (item.type === "stroke" || item.type === "highlighter") {
-      if (!item.points || item.points.length === 0) return null;
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const p of item.points) {
-        if (p.x < minX) minX = p.x;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.y > maxY) maxY = p.y;
-      }
-      return {
-        x: minX,
-        y: minY,
-        width: Math.max(12, maxX - minX),
-        height: Math.max(12, maxY - minY),
-      };
-    }
-    return null;
-  }
-
-  function getDistanceToAnnotationEdge(item: Annotation, px: number, py: number): number {
-    if (item.rects && item.rects.length > 0) {
-      for (const r of item.rects) {
-        if (px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height) {
-          return 0;
-        }
-      }
-      let minDist = Infinity;
-      for (const r of item.rects) {
-        const dTop = distanceToSegment(px, py, r.x, r.y, r.x + r.width, r.y);
-        const dBottom = distanceToSegment(px, py, r.x, r.y + r.height, r.x + r.width, r.y + r.height);
-        const dLeft = distanceToSegment(px, py, r.x, r.y, r.x, r.y + r.height);
-        const dRight = distanceToSegment(px, py, r.x + r.width, r.y, r.x + r.width, r.y + r.height);
-        minDist = Math.min(minDist, dTop, dBottom, dLeft, dRight);
-      }
-      return minDist;
-    }
-    if (item.type === "line" || item.type === "arrow") {
-      return distanceToSegment(px, py, item.startX ?? 0, item.startY ?? 0, item.endX ?? 0, item.endY ?? 0);
-    }
-    if (item.type === "rect") {
-      const x = item.x ?? 0;
-      const y = item.y ?? 0;
-      const w = item.width ?? 40;
-      const h = item.height ?? 30;
-      const minX = Math.min(x, x + w);
-      const maxX = Math.max(x, x + w);
-      const minY = Math.min(y, y + h);
-      const maxY = Math.max(y, y + h);
-      // ONLY check edge border distances! Never capture inside clicks, allowing text selection inside box!
-      const dTop = distanceToSegment(px, py, minX, minY, maxX, minY);
-      const dBottom = distanceToSegment(px, py, minX, maxY, maxX, maxY);
-      const dLeft = distanceToSegment(px, py, minX, minY, minX, maxY);
-      const dRight = distanceToSegment(px, py, maxX, minY, maxX, maxY);
-      return Math.min(dTop, dBottom, dLeft, dRight);
-    }
-    if (item.type === "redact" || item.type === "image" || item.type === "text") {
-      const x = item.x ?? 0;
-      const y = item.y ?? 0;
-      const w = item.width ?? 40;
-      const h = item.height ?? 30;
-      const minX = Math.min(x, x + w);
-      const maxX = Math.max(x, x + w);
-      const minY = Math.min(y, y + h);
-      const maxY = Math.max(y, y + h);
-      if (px >= minX && px <= maxX && py >= minY && py <= maxY) return 0;
-      const dTop = distanceToSegment(px, py, minX, minY, maxX, minY);
-      const dBottom = distanceToSegment(px, py, minX, maxY, maxX, maxY);
-      const dLeft = distanceToSegment(px, py, minX, minY, minX, maxY);
-      const dRight = distanceToSegment(px, py, maxX, minY, maxX, maxY);
-      return Math.min(dTop, dBottom, dLeft, dRight);
-    }
-    if (item.type === "circle") {
-      const x = item.x ?? 0;
-      const y = item.y ?? 0;
-      const w = item.width ?? 40;
-      const h = item.height ?? 30;
-      const minX = Math.min(x, x + w);
-      const minY = Math.min(y, y + h);
-      const cx = minX + Math.abs(w) / 2;
-      const cy = minY + Math.abs(h) / 2;
-      const rx = Math.max(1, Math.abs(w) / 2);
-      const ry = Math.max(1, Math.abs(h) / 2);
-      const avgR = (rx + ry) / 2;
-      const distFromCenter = Math.hypot(px - cx, py - cy);
-      // ONLY check circumference edge! Never capture inside clicks!
-      return Math.abs(distFromCenter - avgR);
-    }
-    if (item.type === "stroke" || item.type === "highlighter") {
-      if (!item.points || item.points.length === 0) return Infinity;
-      let minDist = Infinity;
-      for (let i = 0; i < item.points.length; i++) {
-        const p = item.points[i];
-        const d = Math.hypot(p.x - px, p.y - py);
-        if (d < minDist) minDist = d;
-        if (i > 0) {
-          const segD = distanceToSegment(px, py, item.points[i - 1].x, item.points[i - 1].y, p.x, p.y);
-          if (segD < minDist) minDist = segD;
-        }
-      }
-      return minDist;
-    }
-    return Infinity;
-  }
-
-  function findHitAnnotation(pos: { x: number; y: number }, list: Annotation[]): Annotation | null {
-    let bestItem: Annotation | null = null;
-    let minDistance = 18; // 18px edge tolerance for easy shape grabbing
-
-    for (let i = list.length - 1; i >= 0; i--) {
-      const a = list[i];
-      const dist = getDistanceToAnnotationEdge(a, pos.x, pos.y);
-      if (dist < minDistance) {
-        minDistance = dist;
-        bestItem = a;
-      }
-    }
-    return bestItem;
-  }
 
   function pushHistory(docId: string, page: number) {
     if (!activeDoc) return;
@@ -1904,7 +1873,9 @@
 
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      changeZoom(e.deltaY < 0 ? 0.1 : -0.1);
+      if (!activeDoc) return;
+      const delta = e.deltaY < 0 ? 0.15 : -0.15;
+      applyZoom(getLiveDocScale(activeDoc.id, activeDoc.scale) + delta, e.clientX, e.clientY);
       return;
     }
 
@@ -2035,8 +2006,7 @@
         x: e.clientX - rect.left,
         y: e.clientY - rect.top,
       };
-      const scaleRatio = rect.width / overlayCanvas.width;
-      eraserDisplayDiameter = Math.max(6, eraserSize * scaleRatio);
+      eraserDisplayDiameter = Math.max(6, eraserSize);
     }
 
     if (currentTool === "select" && !isPointerDown) {
@@ -2259,6 +2229,7 @@
     const currentList = [...(activeDoc.annotations[activeDoc.currentPage] || [])];
 
     if (currentTool === "eraser") {
+      const pdfStrokeWidth = eraserSize / (activeDoc.scale || 1);
       if (eraserMode === "precision") {
         if (currentStrokePoints.length > 0) {
           if (currentStrokePoints.length === 1) {
@@ -2269,7 +2240,7 @@
             id: Math.random().toString(36).slice(2),
             type: "stroke",
             points: [...currentStrokePoints],
-            strokeWidth: eraserSize,
+            strokeWidth: pdfStrokeWidth,
             blendMode: "destination-out",
           });
           activeDoc.annotations[activeDoc.currentPage] = currentList;
@@ -2286,7 +2257,7 @@
             type: "stroke",
             points: [...currentStrokePoints],
             color: "#ffffff",
-            strokeWidth: eraserSize,
+            strokeWidth: pdfStrokeWidth,
             opacity: 1.0,
           });
           activeDoc.annotations[activeDoc.currentPage] = currentList;
@@ -2435,15 +2406,19 @@
   }
 
   function drawActiveDraft() {
-    if (!overlayCtx || !activeDoc) return;
+    if (!overlayCtx || !overlayCanvas || !activeDoc) return;
+    const dims = getPagePdfDims(activeDoc.currentPage);
+    const sx = overlayCanvas.width / Math.max(1, dims.width);
+    const sy = overlayCanvas.height / Math.max(1, dims.height);
+
     overlayCtx.save();
-    overlayCtx.scale(activeDoc.scale, activeDoc.scale);
+    overlayCtx.setTransform(sx, 0, 0, sy, 0, 0);
 
     if (currentTool === "eraser" && eraserMode === "precision" && currentStrokePoints.length > 1) {
       overlayCtx.save();
       overlayCtx.globalCompositeOperation = "destination-out";
       overlayCtx.strokeStyle = "rgba(0,0,0,1)";
-      overlayCtx.lineWidth = eraserSize / activeDoc.scale;
+      overlayCtx.lineWidth = eraserSize / (activeDoc.scale || 1);
       overlayCtx.lineCap = "round";
       overlayCtx.lineJoin = "round";
       overlayCtx.beginPath();
@@ -2456,7 +2431,7 @@
     } else if (currentTool === "eraser" && eraserMode === "whiteout" && currentStrokePoints.length > 1) {
       overlayCtx.save();
       overlayCtx.strokeStyle = "#ffffff";
-      overlayCtx.lineWidth = eraserSize / activeDoc.scale;
+      overlayCtx.lineWidth = eraserSize / (activeDoc.scale || 1);
       overlayCtx.lineCap = "round";
       overlayCtx.lineJoin = "round";
       overlayCtx.beginPath();
@@ -2499,14 +2474,16 @@
           Math.abs(currentY - startY)
         );
       }
-      overlayCtx.strokeStyle = currentColor;
-      overlayCtx.lineWidth = currentStrokeWidth;
-      overlayCtx.strokeRect(
-        Math.min(startX, currentX),
-        Math.min(startY, currentY),
-        Math.abs(currentX - startX),
-        Math.abs(currentY - startY)
-      );
+      if (currentColor && currentColor !== "transparent") {
+        overlayCtx.strokeStyle = currentColor;
+        overlayCtx.lineWidth = currentStrokeWidth;
+        overlayCtx.strokeRect(
+          Math.min(startX, currentX),
+          Math.min(startY, currentY),
+          Math.abs(currentX - startX),
+          Math.abs(currentY - startY)
+        );
+      }
     } else if (currentTool === "redact") {
       overlayCtx.fillStyle = "#000000";
       overlayCtx.fillRect(
@@ -2522,14 +2499,16 @@
       const cx = Math.min(startX, currentX) + rx;
       const cy = Math.min(startY, currentY) + ry;
       overlayCtx.beginPath();
-      overlayCtx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      overlayCtx.ellipse(cx, cy, Math.abs(rx), Math.abs(ry), 0, 0, Math.PI * 2);
       if (currentFillColor && currentFillColor !== "transparent") {
         overlayCtx.fillStyle = currentFillColor;
         overlayCtx.fill();
       }
-      overlayCtx.strokeStyle = currentColor;
-      overlayCtx.lineWidth = currentStrokeWidth;
-      overlayCtx.stroke();
+      if (currentColor && currentColor !== "transparent") {
+        overlayCtx.strokeStyle = currentColor;
+        overlayCtx.lineWidth = currentStrokeWidth;
+        overlayCtx.stroke();
+      }
     } else if (currentTool === "line") {
       overlayCtx.strokeStyle = currentColor;
       overlayCtx.lineWidth = currentStrokeWidth;
@@ -2551,6 +2530,7 @@
     }
 
     overlayCtx.restore();
+    overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
   }
 
   function commitTextInput() {
@@ -2592,146 +2572,31 @@
     redrawOverlay(currentList);
   }
 
-  function redrawOverlay(listOverride?: Annotation[]) {
-    if (!overlayCtx || !overlayCanvas || !activeDoc) return;
-    overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+  function redrawOverlay(
+    listOverride?: Annotation[],
+    dimsOverride?: { width: number; height: number },
+    canvasOverride?: HTMLCanvasElement
+  ) {
+    const targetCanvas = canvasOverride || overlayCanvas;
+    if (!targetCanvas || !activeDoc) return;
+    overlayCtx = targetCanvas.getContext("2d");
+    if (!overlayCtx) return;
+
+    overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+    overlayCtx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+
     const list = listOverride || (activeDoc.annotations && activeDoc.annotations[activeDoc.currentPage]) || [];
+    const dims = dimsOverride || getPagePdfDims(activeDoc.currentPage);
+    const sx = targetCanvas.width / Math.max(1, dims.width);
+    const sy = targetCanvas.height / Math.max(1, dims.height);
 
     overlayCtx.save();
-    overlayCtx.scale(activeDoc.scale, activeDoc.scale);
+    overlayCtx.setTransform(sx, 0, 0, sy, 0, 0);
 
     for (const item of list) {
-      overlayCtx.save();
-      if (item.blendMode === "destination-out") {
-        if (item.points && item.points.length > 1) {
-          overlayCtx.globalCompositeOperation = "destination-out";
-          overlayCtx.strokeStyle = "rgba(0,0,0,1)";
-          overlayCtx.lineWidth = (item.strokeWidth || 20) / activeDoc.scale;
-          overlayCtx.lineCap = "round";
-          overlayCtx.lineJoin = "round";
-          overlayCtx.beginPath();
-          overlayCtx.moveTo(item.points[0].x, item.points[0].y);
-          for (let i = 1; i < item.points.length; i++) {
-            overlayCtx.lineTo(item.points[i].x, item.points[i].y);
-          }
-          overlayCtx.stroke();
-          overlayCtx.globalCompositeOperation = "source-over";
-        }
-      } else if (item.type === "stroke" && item.points && item.points.length > 1) {
-        overlayCtx.strokeStyle = item.color || "#000";
-        overlayCtx.lineWidth = item.strokeWidth || 3;
-        overlayCtx.lineCap = "round";
-        overlayCtx.lineJoin = "round";
-        overlayCtx.beginPath();
-        overlayCtx.moveTo(item.points[0].x, item.points[0].y);
-        for (let i = 1; i < item.points.length; i++) {
-          overlayCtx.lineTo(item.points[i].x, item.points[i].y);
-        }
-        overlayCtx.stroke();
-      } else if (item.type === "highlighter" && item.points && item.points.length > 1) {
-        overlayCtx.strokeStyle = item.color || highlighterColors[0];
-        overlayCtx.lineWidth = item.strokeWidth || 18;
-        overlayCtx.lineCap = "round";
-        overlayCtx.lineJoin = "round";
-        overlayCtx.beginPath();
-        overlayCtx.moveTo(item.points[0].x, item.points[0].y);
-        for (let i = 1; i < item.points.length; i++) {
-          overlayCtx.lineTo(item.points[i].x, item.points[i].y);
-        }
-        overlayCtx.stroke();
-      } else if (item.type === "text" && item.text && item.x !== undefined && item.y !== undefined) {
-        if (item.opacity !== undefined) overlayCtx.globalAlpha = item.opacity;
-        overlayCtx.font = `${item.fontSize || 18}px sans-serif`;
-        overlayCtx.fillStyle = item.color || "#9333ea";
-        overlayCtx.textBaseline = "top";
-        overlayCtx.fillText(item.text, item.x, item.y);
-      } else if (item.type === "rect" && item.x !== undefined && item.y !== undefined) {
-        if (item.opacity !== undefined) overlayCtx.globalAlpha = item.opacity;
-        if (item.fillColor && item.fillColor !== "transparent") {
-          overlayCtx.fillStyle = item.fillColor;
-          overlayCtx.fillRect(item.x, item.y, item.width || 0, item.height || 0);
-        }
-        overlayCtx.strokeStyle = item.color || "#000";
-        overlayCtx.lineWidth = item.strokeWidth || 3;
-        overlayCtx.strokeRect(item.x, item.y, item.width || 0, item.height || 0);
-      } else if (item.type === "redact" && item.x !== undefined && item.y !== undefined) {
-        overlayCtx.fillStyle = item.fillColor || "#000000";
-        overlayCtx.fillRect(item.x, item.y, item.width || 0, item.height || 0);
-      } else if (item.type === "circle" && item.x !== undefined && item.y !== undefined) {
-        if (item.opacity !== undefined) overlayCtx.globalAlpha = item.opacity;
-        const rx = (item.width || 0) / 2;
-        const ry = (item.height || 0) / 2;
-        overlayCtx.beginPath();
-        overlayCtx.ellipse(item.x + rx, item.y + ry, rx, ry, 0, 0, Math.PI * 2);
-        if (item.fillColor && item.fillColor !== "transparent") {
-          overlayCtx.fillStyle = item.fillColor;
-          overlayCtx.fill();
-        }
-        overlayCtx.strokeStyle = item.color || "#000";
-        overlayCtx.lineWidth = item.strokeWidth || 3;
-        overlayCtx.stroke();
-      } else if (item.type === "line" && item.startX !== undefined && item.startY !== undefined && item.endX !== undefined && item.endY !== undefined) {
-        if (item.opacity !== undefined) overlayCtx.globalAlpha = item.opacity;
-        overlayCtx.strokeStyle = item.color || "#000";
-        overlayCtx.lineWidth = item.strokeWidth || 3;
-        overlayCtx.beginPath();
-        overlayCtx.moveTo(item.startX, item.startY);
-        overlayCtx.lineTo(item.endX, item.endY);
-        overlayCtx.stroke();
-      } else if (item.type === "arrow" && item.startX !== undefined && item.startY !== undefined && item.endX !== undefined && item.endY !== undefined) {
-        renderArrow(
-          overlayCtx,
-          item.startX,
-          item.startY,
-          item.endX,
-          item.endY,
-          item.color || "#000",
-          item.strokeWidth || 3,
-          item.opacity
-        );
-      } else if (item.type === "image" && item.x !== undefined && item.y !== undefined) {
-        if (item.imageEl instanceof HTMLImageElement && item.imageEl.complete && item.imageEl.naturalWidth > 0) {
-          overlayCtx.drawImage(item.imageEl, item.x, item.y, item.width || 120, item.height || 60);
-        } else if (item.imageData && typeof item.imageData === "string" && !item.imageEl) {
-          const tempImg = new Image();
-          tempImg.onload = () => {
-            item.imageEl = tempImg;
-            redrawOverlay();
-          };
-          tempImg.src = item.imageData;
-          item.imageEl = tempImg;
-        }
-      } else if (item.rects && item.rects.length > 0) {
-        if (item.opacity !== undefined) overlayCtx.globalAlpha = item.opacity;
-        if (item.type === "underline") {
-          overlayCtx.strokeStyle = item.color || "#dc2626";
-          overlayCtx.lineWidth = item.strokeWidth || 2;
-          overlayCtx.beginPath();
-          for (const r of item.rects) {
-            const ly = r.y + r.height - 1;
-            overlayCtx.moveTo(r.x, ly);
-            overlayCtx.lineTo(r.x + r.width, ly);
-          }
-          overlayCtx.stroke();
-        } else if (item.type === "strike") {
-          overlayCtx.strokeStyle = item.color || "#dc2626";
-          overlayCtx.lineWidth = item.strokeWidth || 2;
-          overlayCtx.beginPath();
-          for (const r of item.rects) {
-            const ly = r.y + r.height / 2;
-            overlayCtx.moveTo(r.x, ly);
-            overlayCtx.lineTo(r.x + r.width, ly);
-          }
-          overlayCtx.stroke();
-        } else if (item.type === "highlighter") {
-          overlayCtx.fillStyle = item.fillColor || item.color || "rgba(250, 204, 21, 0.45)";
-          for (const r of item.rects) {
-            overlayCtx.fillRect(r.x, r.y, r.width, r.height);
-          }
-        }
-      }
-
-      overlayCtx.restore();
+      drawSingleAnnotation(overlayCtx, item, activeDoc.scale, highlighterColors, () => {
+        redrawOverlay(listOverride, dimsOverride, targetCanvas);
+      });
     }
 
     // Active Search Match Highlight (Yellow glowing box)
@@ -2812,7 +2677,8 @@
       }
     }
 
-    overlayCtx.restore(); // restores the overlayCtx.scale(activeDoc.scale, activeDoc.scale)
+    overlayCtx.restore();
+    overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
   }
 
   function handleSaveSignature(dataUrl: string) {
@@ -2824,8 +2690,9 @@
       const aspect = img.width / img.height;
       const w = 150;
       const h = w / aspect;
-      const baseW = (overlayCanvas?.width || 600) / activeDoc.scale;
-      const baseH = (overlayCanvas?.height || 800) / activeDoc.scale;
+      const dims = getPagePdfDims(activeDoc.currentPage);
+      const baseW = dims.width;
+      const baseH = dims.height;
       const newAnn: Annotation = {
         id: Math.random().toString(36).slice(2),
         type: "image",
@@ -2864,7 +2731,10 @@
       redoStacks[activeDoc.id] = [];
       historyVersion++;
 
-      const cleanBytes = await cleanWatermarkBytes(activeDoc.path, activeDoc.cleanPdfBytes ?? null);
+      const cleanBytes = await cleanWatermarkBytes(
+        activeDoc.path,
+        activeDoc.cleanPdfBytes ?? activeDoc.decryptedBytes ?? null
+      );
       const safeCleanBytes = cleanBytes.slice(0);
       const refreshedHandle = await openPdf(activeDoc.path, safeCleanBytes.slice(0));
       await activeDoc.handle.destroy();
@@ -3161,12 +3031,12 @@
       // Ctrl + 0 : Varsayılan zoom (%150) / Ctrl + 1 : %100
       if (e.key === "0") {
         e.preventDefault();
-        if (activeDoc) updateDocScale(activeDoc.id, 1.5);
+        if (activeDoc) applyZoom(1.5);
         return;
       }
       if (e.key === "1") {
         e.preventDefault();
-        if (activeDoc) updateDocScale(activeDoc.id, 1.0);
+        if (activeDoc) applyZoom(1.0);
         return;
       }
 
@@ -3331,12 +3201,16 @@
           await fillForm(activeDoc.path, outputPath, docFormValues);
         } else if (activeDoc.cleanPdfBytes) {
           await writePdfBytes(outputPath, activeDoc.cleanPdfBytes);
+        } else if (activeDoc.decryptedBytes) {
+          await writePdfBytes(outputPath, activeDoc.decryptedBytes);
         }
 
         if (outputPath !== activeDoc.path) {
           updateDocPath(activeDoc.id, outputPath);
         }
         activeDoc.cleanPdfBytes = undefined;
+        activeDoc.decryptedBytes = undefined;
+        activeDoc.unlockedPassword = undefined;
 
         // Reload document handle so editor has fresh state
         try {
@@ -3362,6 +3236,9 @@
 
       for (const p of editedPages) {
         const rendered = await activeDoc.handle.renderPage(p, saveScale);
+        const dims = await activeDoc.handle.getPageDimensions(p);
+        const sx = rendered.width / Math.max(1, dims.width);
+        const sy = rendered.height / Math.max(1, dims.height);
         const list = activeDoc.annotations[p] || [];
         const redactItems = list.filter((item) => item.type === "redact");
         const nonRedactItems = list.filter((item) => item.type !== "redact");
@@ -3375,7 +3252,7 @@
           // Draw base page
           rCtx.drawImage(rendered, 0, 0);
           rCtx.save();
-          rCtx.scale(saveScale, saveScale);
+          rCtx.scale(sx, sy);
           for (const item of redactItems) {
             drawSingleAnnotation(rCtx, item, saveScale);
           }
@@ -3393,8 +3270,8 @@
 
         // 2. All non-redact items (highlight, text, rect, circle, pen, signature, whiteout) go into a transparent overlay
         if (nonRedactItems.length > 0) {
-          const unscaledW = rendered.width / saveScale;
-          const unscaledH = rendered.height / saveScale;
+          const unscaledW = dims.width;
+          const unscaledH = dims.height;
           const bbox = calculateAnnotationsBoundingBox(nonRedactItems, unscaledW, unscaledH);
 
           const useCrop = bbox !== null && (bbox.width * bbox.height < unscaledW * unscaledH * 0.85);
@@ -3403,10 +3280,10 @@
           let overlayBbox: [number, number, number, number] | null = null;
 
           if (useCrop && bbox) {
-            offCanvas.width = Math.ceil(bbox.width * saveScale);
-            offCanvas.height = Math.ceil(bbox.height * saveScale);
+            offCanvas.width = Math.ceil(bbox.width * sx);
+            offCanvas.height = Math.ceil(bbox.height * sy);
             offCtx.save();
-            offCtx.scale(saveScale, saveScale);
+            offCtx.scale(sx, sy);
             offCtx.translate(-bbox.minX, -bbox.minY);
             for (const item of nonRedactItems) {
               drawSingleAnnotation(offCtx, item, saveScale);
@@ -3418,7 +3295,7 @@
             offCanvas.width = rendered.width;
             offCanvas.height = rendered.height;
             offCtx.save();
-            offCtx.scale(saveScale, saveScale);
+            offCtx.scale(sx, sy);
             for (const item of nonRedactItems) {
               drawSingleAnnotation(offCtx, item, saveScale);
             }
@@ -3451,7 +3328,7 @@
       }
 
       let sourcePdfForOverlays = activeDoc.path;
-      let inputBytesForOverlays = activeDoc.cleanPdfBytes ?? null;
+      let inputBytesForOverlays = activeDoc.cleanPdfBytes ?? activeDoc.decryptedBytes ?? null;
       if (hasFormChanges) {
         await fillForm(activeDoc.path, outputPath, docFormValues);
         sourcePdfForOverlays = outputPath;
@@ -3468,6 +3345,8 @@
       );
 
       activeDoc.cleanPdfBytes = undefined;
+      activeDoc.decryptedBytes = undefined;
+      activeDoc.unlockedPassword = undefined;
       try {
         localStorage.setItem("pdfkit_ann_" + outputPath, editorData);
       } catch {}
@@ -3868,6 +3747,26 @@
             <Stamp size={14} /> Filigranı Kaldır
           {/if}
         </button>
+
+        {#if signatureResult?.has_signatures}
+          {@const allSigIntact = signatureResult.signatures.every((s) => s.byte_range_valid && s.covers_whole_document)}
+          <button
+            type="button"
+            class="flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-semibold transition-all shadow-xs
+              {allSigIntact
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/60 dark:text-emerald-300'
+                : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-300'}"
+            title="E-İmza / Mali Mühür sertifika detaylarını görüntüle"
+            on:click={() => (showSignatureBadgeModal = true)}
+          >
+            {#if allSigIntact}
+              <ShieldCheck size={14} />
+            {:else}
+              <ShieldAlert size={14} />
+            {/if}
+            <span>E-İmzalı{signatureResult.signatures.some((s) => s.is_pades) ? " (PAdES)" : ""}</span>
+          </button>
+        {/if}
       </div>
 
       <!-- Controls on right -->
@@ -4371,6 +4270,7 @@
                 onLinkClick={handleLinkClick}
                 let:pagePixelWidth
                 let:pagePixelHeight
+                let:pageDims
               >
                 {#if p === activeDoc.currentPage}
                   <!-- Interactive AcroForm Fields -->
@@ -4482,10 +4382,21 @@
                   <!-- Interactive Overlay Canvas -->
                   <canvas
                     bind:this={overlayCanvas}
-                    width={pagePixelWidth}
-                    height={pagePixelHeight}
+                    use:syncActiveOverlay={{
+                      width: pagePixelWidth,
+                      height: pagePixelHeight,
+                      pdfWidth: pageDims.width,
+                      pdfHeight: pageDims.height,
+                      docId: activeDoc.id,
+                      page: activeDoc.currentPage,
+                      scale: activeDoc.scale,
+                      annotations: activeDoc.annotations[activeDoc.currentPage] || [],
+                      selectedIds: selectedAnnotationIds,
+                      searchMatch: activeSearchMatch,
+                      tool: currentTool,
+                    }}
                     style="cursor: {canvasCursor}; pointer-events: {overlayPointerEvents};"
-                    class="absolute inset-0 touch-none z-10"
+                    class="absolute inset-0 w-full h-full touch-none z-10"
                     on:mousedown={onMouseDown}
                     on:mousemove={onMouseMove}
                     on:mouseup={onMouseUp}
@@ -4503,18 +4414,18 @@
                     </div>
                   {/if}
 
-                  <!-- Floating Inline Text Input: Uses exact CSS coordinates & reliable keyboard / button confirm -->
+                  <!-- Floating Inline Text Input: Uses exact PDF coordinate ratio so zooming keeps input pinned -->
                   {#if textInputVisible}
                     <div
                       class="absolute z-30 flex items-center gap-1 rounded-xl border-2 border-purple-500 p-1.5 shadow-xl backdrop-blur-md"
-                      style="left: {textInputCssX}px; top: {textInputCssY}px; background-color: rgba(255, 255, 255, 0.85);"
+                      style="left: {(textInputCanvasX / pageDims.width) * pagePixelWidth}px; top: {(textInputCanvasY / pageDims.height) * pagePixelHeight}px; background-color: rgba(255, 255, 255, 0.85);"
                     >
                       <input
                         bind:this={textInputRef}
                         bind:value={textInputVal}
                         placeholder="Metin yazın..."
                         class="rounded border-none bg-transparent px-2 py-0.5 font-medium outline-none text-zinc-900"
-                        style="font-size: {currentFontSize}px; color: {currentColor}; font-family: sans-serif;"
+                        style="font-size: {Math.max(8, Math.round(currentFontSize * activeDoc.scale))}px; color: {currentColor}; font-family: sans-serif;"
                         on:keydown={(e) => {
                           if (e.key === "Enter") {
                             e.preventDefault();
@@ -4552,108 +4463,21 @@
         {/if}
       </div>
 
-      <!-- Floating Selection Action Bar for Selected Text -->
-      {#if selectedText && selectedTextRect}
-        <div
-          class="fixed z-50 flex items-center gap-1 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 p-1 shadow-2xl backdrop-blur-md animate-in fade-in zoom-in-95 duration-150 text-xs"
-          style="left: {selectedTextRect.left}px; top: {Math.max(10, selectedTextRect.top - 40)}px; transform: translateX(-50%);"
-        >
-          <button
-            class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-amber-50 text-amber-600 dark:hover:bg-amber-950/40 font-medium transition-colors"
-            title="Seçili metni vurgula"
-            on:click={() => applyTextAction("highlight")}
-          >
-            <Highlighter size={13} />
-            <span>Vurgula</span>
-          </button>
-          <button
-            class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-rose-50 text-rose-600 dark:hover:bg-rose-950/40 font-medium transition-colors"
-            title="Seçili metnin altını çiz"
-            on:click={() => applyTextAction("underline")}
-          >
-            <Underline size={13} />
-            <span>Altını Çiz</span>
-          </button>
-          <button
-            class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 text-zinc-700 dark:hover:bg-zinc-800 dark:text-zinc-200 font-medium transition-colors"
-            title="Seçili metnin üstünü çiz"
-            on:click={() => applyTextAction("strikethrough")}
-          >
-            <Strikethrough size={13} />
-            <span>Üstünü Çiz</span>
-          </button>
-          <div class="h-3.5 w-px bg-zinc-200 dark:bg-zinc-700"></div>
-          <button
-            class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 text-zinc-600 dark:hover:bg-zinc-800 dark:text-zinc-300 font-medium transition-colors"
-            title="Panoya kopyala (Ctrl+C)"
-            on:click={copySelectedText}
-          >
-            <Copy size={13} />
-            <span>Kopyala</span>
-          </button>
-        </div>
-      {/if}
-
-      <!-- Floating Reading Mode Header Bar -->
-      {#if isReadingMode && activeDoc}
-        <div class="fixed top-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 px-4 py-2 rounded-2xl bg-zinc-900/90 text-white shadow-2xl backdrop-blur-md border border-white/10 text-xs">
-          <button
-            class="flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-white/10 disabled:opacity-30"
-            disabled={activeDoc.currentPage <= 1}
-            on:click={() => setPage(activeDoc.currentPage - 1)}
-          >
-            <ChevronLeft size={16} />
-          </button>
-          <span class="font-medium">Sayfa {activeDoc.currentPage} / {activeDoc.pageCount}</span>
-          <button
-            class="flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-white/10 disabled:opacity-30"
-            disabled={activeDoc.currentPage >= activeDoc.pageCount}
-            on:click={() => setPage(activeDoc.currentPage + 1)}
-          >
-            <ChevronRight size={16} />
-          </button>
-          <div class="h-4 w-px bg-white/20"></div>
-          <button class="p-1 hover:bg-white/10 rounded" title="Uzaklaştır" on:click={() => changeZoom(-0.2)}>
-            <ZoomOut size={15} />
-          </button>
-          <span class="font-mono text-[11px]">%{Math.round(activeDoc.scale * 100)}</span>
-          <button class="p-1 hover:bg-white/10 rounded" title="Yakınlaştır" on:click={() => changeZoom(0.2)}>
-            <ZoomIn size={15} />
-          </button>
-          <div class="h-4 w-px bg-white/20"></div>
-          <button
-            class="flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-1 font-semibold transition-colors"
-            on:click={toggleReadingMode}
-            title="Okuma modundan çık (Esc)"
-          >
-            <X size={14} /> Çıkış (Esc)
-          </button>
-        </div>
-      {/if}
+      <EditorTextSelectionBar
+        {selectedText}
+        {selectedTextRect}
+        onApplyTextAction={applyTextAction}
+        onCopySelectedText={copySelectedText}
+      />
     </div>
 
-    {#if !isReadingMode}
-      <!-- Bottom Page Navigation Bar -->
-      <div class="flex items-center justify-center gap-4 border-t border-zinc-200 bg-white px-4 py-1.5 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 shrink-0">
-        <button
-          class="flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
-          disabled={activeDoc.currentPage <= 1}
-          on:click={() => setPage(activeDoc.currentPage - 1)}
-        >
-          <ChevronLeft size={16} /> Önceki
-        </button>
-
-        <span class="font-medium">Sayfa {activeDoc.currentPage} / {activeDoc.pageCount}</span>
-
-        <button
-          class="flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
-          disabled={activeDoc.currentPage >= activeDoc.pageCount}
-          on:click={() => setPage(activeDoc.currentPage + 1)}
-        >
-          Sonraki <ChevronRight size={16} />
-        </button>
-      </div>
-    {/if}
+    <EditorReadingBar
+      {activeDoc}
+      {isReadingMode}
+      onSetPage={(p) => setPage(p)}
+      onChangeZoom={changeZoom}
+      onToggleReadingMode={toggleReadingMode}
+    />
   {/if}
 </div>
 
@@ -4661,6 +4485,14 @@
   <SignaturePadModal
     onClose={() => (showSignatureModal = false)}
     onSaveSignature={handleSaveSignature}
+  />
+{/if}
+
+{#if showSignatureBadgeModal && signatureResult && activeDoc}
+  <SignatureBadgeModal
+    docName={activeDoc.name}
+    result={signatureResult}
+    onClose={() => (showSignatureBadgeModal = false)}
   />
 {/if}
 
@@ -4701,84 +4533,23 @@
 {/if}
 
 {#if showRemoveWatermarkModal && activeDoc}
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
-    <div class="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 animate-in fade-in zoom-in-95 duration-150">
-      <div class="flex items-center gap-3 mb-4">
-        <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-400">
-          <Stamp size={20} />
-        </div>
-        <div>
-          <h3 class="text-base font-bold text-zinc-900 dark:text-zinc-100">Filigranı Kaldır</h3>
-          <p class="text-xs text-zinc-500 dark:text-zinc-400">Belgedeki tüm filigranları ve damgaları temizler.</p>
-        </div>
-      </div>
-
-      <p class="mb-6 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
-        Bu işlem belgedeki tüm çapraz filigranları, damgaları ve şeffaf işaretleri otomatik olarak temizler. Devam etmek istiyor musunuz?
-      </p>
-
-      <div class="flex items-center justify-end gap-2.5">
-        <button
-          type="button"
-          class="rounded-xl border border-zinc-300 px-4 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 transition-colors"
-          disabled={isRemovingWatermark}
-          on:click={() => (showRemoveWatermarkModal = false)}
-        >
-          Vazgeç
-        </button>
-        <button
-          type="button"
-          class="flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white shadow-md shadow-rose-600/25 hover:bg-rose-500 disabled:opacity-50 transition-all active:scale-95"
-          disabled={isRemovingWatermark}
-          on:click={handleRemoveWatermarkApplyDirectly}
-        >
-          <Stamp size={14} />
-          {isRemovingWatermark ? "Temizleniyor..." : "Filigranı Kaldır"}
-        </button>
-      </div>
-    </div>
-  </div>
+  <RemoveWatermarkModal
+    {isRemovingWatermark}
+    onConfirm={handleRemoveWatermarkApplyDirectly}
+    onCancel={() => (showRemoveWatermarkModal = false)}
+  />
 {/if}
 
 {#if isAutoScrolling}
-  <!-- Global capture overlay to lock cursor style and catch all clicks across the entire window -->
-  <!-- svelte-ignore a11y-no-static-element-interactions -->
-  <div
-    class="fixed inset-0 z-[9998] select-none"
-    style="cursor: {canvasCursor};"
-    on:mousedown|stopPropagation|preventDefault={handleOverlayMouseDown}
-    on:mouseup|stopPropagation|preventDefault={onAutoScrollMouseUp}
-    on:contextmenu|preventDefault
-  ></div>
-
-  <!-- Direction Indicator Compass Widget (Fixed at initial middle-click origin point) -->
-  <div
-    class="pointer-events-none fixed z-[9999] flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-indigo-500/80 bg-zinc-900/90 text-white shadow-2xl backdrop-blur-md select-none transition-transform"
-    style="left: {autoScrollAnchorX}px; top: {autoScrollAnchorY}px;"
-  >
-    <!-- Top arrow -->
-    <ChevronUp
-      size={14}
-      class="absolute top-0.5 text-zinc-400 transition-all {autoScrollDirUp ? 'scale-125 text-indigo-400' : 'opacity-40'}"
-    />
-    <!-- Bottom arrow -->
-    <ChevronDown
-      size={14}
-      class="absolute bottom-0.5 text-zinc-400 transition-all {autoScrollDirDown ? 'scale-125 text-indigo-400' : 'opacity-40'}"
-    />
-    <!-- Left arrow -->
-    <ChevronLeft
-      size={12}
-      class="absolute left-0.5 text-zinc-400 transition-all {autoScrollDirLeft ? 'scale-125 text-indigo-400' : 'opacity-30'}"
-    />
-    <!-- Right arrow -->
-    <ChevronRight
-      size={12}
-      class="absolute right-0.5 text-zinc-400 transition-all {autoScrollDirRight ? 'scale-125 text-indigo-400' : 'opacity-30'}"
-    />
-    <!-- Center pivot dot -->
-    <div
-      class="h-2 w-2 rounded-full transition-all {autoScrollDirUp || autoScrollDirDown || autoScrollDirLeft || autoScrollDirRight ? 'bg-indigo-400 scale-90' : 'bg-white shadow-[0_0_8px_rgba(255,255,255,0.8)]'}"
-    ></div>
-  </div>
+  <AutoScrollCompass
+    {canvasCursor}
+    anchorX={autoScrollAnchorX}
+    anchorY={autoScrollAnchorY}
+    dirUp={autoScrollDirUp}
+    dirDown={autoScrollDirDown}
+    dirLeft={autoScrollDirLeft}
+    dirRight={autoScrollDirRight}
+    onMouseDown={handleOverlayMouseDown}
+    onMouseUp={onAutoScrollMouseUp}
+  />
 {/if}

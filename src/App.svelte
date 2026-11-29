@@ -4,12 +4,14 @@
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { currentView, theme, pendingFiles, type ViewId } from "./lib/stores";
+  import { currentView, theme, pendingFiles, isCommandPaletteOpen, type ViewId } from "./lib/stores";
   import { openPdfDocument, hasAnyUnsavedChanges } from "./lib/docStore";
   import ConfirmModal from "./lib/components/ConfirmModal.svelte";
+  import PasswordModal from "./lib/components/PasswordModal.svelte";
+  import CommandPalette from "./lib/components/CommandPalette.svelte";
   import {
     LayoutGrid, FilePlus2, Scissors, RotateCw, Layers, FileArchive,
-    Image, Lock, Stamp, Sun, Moon, PenLine, History, Info, GitCompare,
+    Image, Lock, Stamp, Sun, Moon, PenLine, History, Info, GitCompare, Zap,
   } from "@lucide/svelte";
   import Toast from "./lib/components/Toast.svelte";
   import Dashboard from "./lib/views/Dashboard.svelte";
@@ -170,6 +172,12 @@
       return;
     }
 
+    if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
+      e.preventDefault();
+      isCommandPaletteOpen.update((v) => !v);
+      return;
+    }
+
     if ((e.ctrlKey || e.metaKey) && (e.key === "q" || e.key === "Q")) {
       e.preventDefault();
       if (hasAnyUnsavedChanges()) {
@@ -243,6 +251,23 @@
       </div>
     </button>
 
+    <div class="px-3 pb-2">
+      <button
+        type="button"
+        on:click={() => isCommandPaletteOpen.set(true)}
+        class="flex w-full items-center justify-between gap-2 rounded-xl border border-zinc-200/90 bg-zinc-50/90 px-2.5 py-1.5 text-xs text-zinc-500 shadow-2xs transition-all hover:border-indigo-400 hover:bg-white hover:text-indigo-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400 dark:hover:border-indigo-500/70 dark:hover:bg-zinc-800 dark:hover:text-indigo-300"
+        title="Hızlı İşlem & Araç Başlatıcıyı Aç (Ctrl+K)"
+      >
+        <span class="flex items-center gap-1.5 font-medium truncate">
+          <Zap size={13} class="text-indigo-500 shrink-0" />
+          <span>Hızlı İşlem</span>
+        </span>
+        <kbd class="rounded border border-zinc-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400">
+          Ctrl+K
+        </kbd>
+      </button>
+    </div>
+
     <div class="flex-1 overflow-y-auto px-3 pb-3">
       {#each nav as section}
         <p class="mb-1 mt-4 px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
@@ -301,6 +326,8 @@
 </div>
 
 <Toast />
+<PasswordModal />
+<CommandPalette />
 
 {#if showExitModal}
   <ConfirmModal

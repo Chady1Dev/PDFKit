@@ -24,31 +24,65 @@ pub struct OcrPageResult {
 }
 
 fn get_ocr_script_path() -> PathBuf {
-    let script_path = PathBuf::from("src-tauri/scripts/ocr_engine.ps1");
-    if script_path.exists() {
-        return script_path;
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidates = [
                 dir.join("scripts").join("ocr_engine.ps1"),
                 dir.join("ocr_engine.ps1"),
-                dir.join("PDFKit").join("src-tauri").join("scripts").join("ocr_engine.ps1"),
-                dir.join("PDFKit").join("scripts").join("ocr_engine.ps1"),
             ];
             for c in &candidates {
                 if c.exists() {
                     return c.clone();
                 }
             }
+            #[cfg(debug_assertions)]
+            {
+                let dev_exe_candidates = [
+                    dir.join("PDFKit").join("src-tauri").join("scripts").join("ocr_engine.ps1"),
+                    dir.join("PDFKit").join("scripts").join("ocr_engine.ps1"),
+                ];
+                for c in &dev_exe_candidates {
+                    if c.exists() {
+                        return c.clone();
+                    }
+                }
+            }
         }
     }
-    script_path
+    #[cfg(debug_assertions)]
+    {
+        let script_path = PathBuf::from("src-tauri/scripts/ocr_engine.ps1");
+        if script_path.exists() {
+            return script_path;
+        }
+    }
+    PathBuf::new()
 }
 
 /// Executes Windows.Media.Ocr on a given image file.
 pub fn run_ocr_on_image(image_path: &Path, language: Option<&str>) -> Result<OcrPageResult, PdfError> {
+    if !image_path.is_file() {
+        return Err(PdfError::Custom("OCR için geçerli bir görsel dosyası bulunamadı.".into()));
+    }
+    crate::pdfutil::validate_output_path(
+        image_path,
+        &["png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif"],
+    )?;
+
+    if let Some(lang) = language {
+        let valid_lang = !lang.is_empty()
+            && lang.len() <= 16
+            && !lang.starts_with('-')
+            && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid_lang {
+            return Err(PdfError::Custom("Geçersiz OCR dil kodu.".into()));
+        }
+    }
+
     let script = get_ocr_script_path();
+    if !script.is_file() {
+        return Err(PdfError::TaskJoin("OCR motoru betiği bulunamadı.".into()));
+    }
     let mut cmd = Command::new("powershell");
     cmd.args([
         "-NoProfile",
@@ -106,6 +140,7 @@ pub async fn add_searchable_ocr_layer(
     image_path: String,
 ) -> Result<OpResult, PdfError> {
     tauri::async_runtime::spawn_blocking(move || {
+        crate::pdfutil::validate_output_path(Path::new(&output), &["pdf"])?;
         let ocr_res = run_ocr_on_image(Path::new(&image_path), None)?;
         let mut doc = Document::load(&input)?;
         if doc.is_encrypted() {

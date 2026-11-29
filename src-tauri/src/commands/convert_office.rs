@@ -26,6 +26,7 @@ pub async fn export_office_document(
 ) -> Result<(), PdfError> {
     CANCELLATION_REQUESTED.store(false, Ordering::SeqCst);
     let path = Path::new(&output_path);
+    crate::pdfutil::validate_output_path(path, &["docx", "pptx", "xlsx", "txt"])?;
     let lang = language.as_deref().unwrap_or("tr");
     let fmt = format.to_lowercase();
     let in_path_ref = input_path.as_deref();

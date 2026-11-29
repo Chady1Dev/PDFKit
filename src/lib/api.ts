@@ -107,6 +107,68 @@ export const encryptPdf = (
 export const decryptPdf = (input: string, output: string, password: string) =>
   invoke<OpResult>("decrypt_pdf", { input, output, password });
 
+export const decryptPdfToBytes = async (input: string, password: string): Promise<Uint8Array> => {
+  const bytes = await invoke<number[] | Uint8Array>("decrypt_pdf_to_bytes", { input, password });
+  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+};
+
+export interface SignatureInfo {
+  field_name: string;
+  signer_name: string;
+  issuer_name: string;
+  serial_number: string | null;
+  signing_time: string | null;
+  reason: string | null;
+  location: string | null;
+  sub_filter: string;
+  is_pades: boolean;
+  byte_range_valid: boolean;
+  covers_whole_document: boolean;
+}
+
+export interface SignatureVerificationResult {
+  has_signatures: boolean;
+  signatures: SignatureInfo[];
+}
+
+export const verifyPdfSignatures = (input: string, password?: string | null) =>
+  invoke<SignatureVerificationResult>("verify_pdf_signatures", { input, password: password ?? null });
+
+export interface MetadataField {
+  key: string;
+  label: string;
+  value: string;
+}
+
+export interface PdfMetadataReport {
+  info_fields: MetadataField[];
+  has_xmp_metadata: boolean;
+  has_javascript: boolean;
+  embedded_files_count: number;
+  annotations_count: number;
+  form_fields_count: number;
+  has_signatures: boolean;
+  signature_count: number;
+}
+
+export const inspectPdfMetadata = (input: string, password?: string | null) =>
+  invoke<PdfMetadataReport>("inspect_pdf_metadata", { input, password: password ?? null });
+
+export const sanitizePdf = (
+  input: string,
+  output: string,
+  password?: string | null,
+  removeAnnotations: boolean = false,
+  flattenForms: boolean = false,
+) =>
+  invoke<OpResult>("sanitize_pdf", {
+    input,
+    output,
+    password: password ?? null,
+    removeAnnotations,
+    flattenForms,
+  });
+
 export const addWatermark = (input: string, output: string, text: string, fontSize: number, opacity: number) =>
   invoke<OpResult>("add_watermark", { input, output, text, fontSize, opacity });
 
@@ -376,6 +438,8 @@ export interface CompareOptions {
   visual_tolerance: number;
   ignore_antialiasing: boolean;
   min_page_similarity: number;
+  left_password?: string | null;
+  right_password?: string | null;
 }
 
 export interface BoundingBox {
