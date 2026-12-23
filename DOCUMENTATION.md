@@ -3,7 +3,7 @@
 > **Sürüm:** 1.1.0 · **Platform:** Windows 10 / 11 (x64) · **Lisans:** AGPL-3.0-or-later
 > **Yığın:** Tauri v2 · Rust 2021 (`lopdf`) · Svelte 5 + TypeScript + Vite + TailwindCSS · `pdf.js` · Python (isteğe bağlı dönüştürme motoru)
 
-Bu belge PDFkit'in mimarisini, modüllerini, IPC sözleşmesini ve çekirdek algoritmalarını açıklar. Kullanıcıya yönelik tanıtım için [README.md](README.md) dosyasına bakın.
+Bu belge PDFkit'in mimarisini, modüllerini, IPC sözleşmesini ve çekirdek algoritmalarını açıklar. Kullanıcıya yönelik tanıtım için [README-TR.md](README-TR.md) (İngilizce: [README.md](README.md)) dosyasına bakın.
 
 ---
 
