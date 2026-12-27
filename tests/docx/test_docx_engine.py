@@ -50,9 +50,10 @@ class TestDocxEngine(unittest.TestCase):
             self.assertIn("[Content_Types].xml", names)
             self.assertIn("word/document.xml", names)
 
-        # Validate content using python-docx
+        # Validate content using python-docx; a title repeated on every page is a header
         doc = Document(self.output_docx)
-        full_text = "\n".join(p.text for p in doc.paragraphs)
+        paragraphs = [*doc.sections[0].header.paragraphs, *doc.paragraphs]
+        full_text = "\n".join(p.text for p in paragraphs)
         self.assertIn("Test Belgesi", full_text)
         self.assertIn("Kahve", full_text)
 

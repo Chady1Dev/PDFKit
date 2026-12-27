@@ -70,7 +70,7 @@ pub struct PythonEnvStatus {
 pub async fn check_python_environment() -> Result<PythonEnvStatus, PdfError> {
     tauri::async_runtime::spawn_blocking(move || {
         let python_candidates = conversion::get_python_candidates();
-        let probe_code = r#"import sys, importlib.util as u; print("VER:" + sys.version.split()[0]); pkgs = ['pymupdf', 'pdf2docx', 'docx', 'pptx', 'xlsxwriter']; missing = [p for p in pkgs if u.find_spec(p) is None]; print("MISSING:" + ",".join(missing) if missing else "ALL_OK")"#;
+        let probe_code = r#"import sys, importlib.util as u; print("VER:" + sys.version.split()[0]); pkgs = ['pymupdf', 'pptx', 'xlsxwriter']; missing = [p for p in pkgs if u.find_spec(p) is None]; print("MISSING:" + ",".join(missing) if missing else "ALL_OK")"#;
 
         let mut fallback_installed: Option<PythonEnvStatus> = None;
 
@@ -137,8 +137,6 @@ pub async fn check_python_environment() -> Result<PythonEnvStatus, PdfError> {
             packages_ready: false,
             missing_packages: vec![
                 "pymupdf".to_string(),
-                "pdf2docx".to_string(),
-                "docx".to_string(),
                 "pptx".to_string(),
                 "xlsxwriter".to_string(),
             ],
@@ -232,55 +230,35 @@ pub async fn install_python_runtime() -> Result<String, PdfError> {
     .map_err(|e| PdfError::TaskJoin(e.to_string()))?
 }
 
+/// PyMuPDF asks for a layout model with its own runtime (about 140 MB) that the engine never
+/// loads, so it is installed without its dependencies.
+const PACKAGE_STEPS: [&[&str]; 2] = [&["--no-deps", "pymupdf"], &["python-pptx", "xlsxwriter"]];
+
+fn install_packages(python: &str, scope: &[&str]) -> bool {
+    PACKAGE_STEPS.iter().all(|step| {
+        let mut cmd = std::process::Command::new(python);
+        cmd.args(["-m", "pip", "install", "--disable-pip-version-check"])
+            .args(scope)
+            .args(*step);
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        cmd.output().is_ok_and(|output| output.status.success())
+    })
+}
+
 #[tauri::command]
 pub async fn install_python_packages() -> Result<String, PdfError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let python_candidates = conversion::get_python_candidates();
-        let packages = ["pymupdf", "pdf2docx", "python-docx", "python-pptx", "xlsxwriter"];
-
-        for cmd_name in &python_candidates {
-            // 1. Standart kurulum denemesi
-            let mut cmd = std::process::Command::new(cmd_name);
-            cmd.arg("-m")
-                .arg("pip")
-                .arg("install")
-                .arg("--disable-pip-version-check")
-                .args(packages);
-
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-
-            if let Ok(output) = cmd.output() {
-                if output.status.success() {
-                    return Ok("Dönüştürme kütüphaneleri başarıyla kuruldu!".to_string());
-                }
-
-                // 2. Eğer Python 'C:\Program Files' altına (All Users) kurulmuşsa ve yönetici izni yoksa '--user' ile kullanıcı profiline kur
-                let mut user_cmd = std::process::Command::new(cmd_name);
-                user_cmd
-                    .arg("-m")
-                    .arg("pip")
-                    .arg("install")
-                    .arg("--user")
-                    .arg("--disable-pip-version-check")
-                    .args(packages);
-
-                #[cfg(target_os = "windows")]
-                {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x08000000;
-                    user_cmd.creation_flags(CREATE_NO_WINDOW);
-                }
-
-                if let Ok(user_out) = user_cmd.output() {
-                    if user_out.status.success() {
-                        return Ok("Dönüştürme kütüphaneleri başarıyla kuruldu!".to_string());
-                    }
-                }
+        for python in &conversion::get_python_candidates() {
+            // A Python installed for all users is read-only without admin rights: use the profile then.
+            if install_packages(python, &[]) || install_packages(python, &["--user"]) {
+                return Ok("Dönüştürme kütüphaneleri başarıyla kuruldu!".to_string());
             }
         }
         Err(PdfError::Custom(

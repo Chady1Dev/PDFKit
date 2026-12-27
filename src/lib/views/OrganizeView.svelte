@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { save } from "@tauri-apps/plugin-dialog";
-  import { X, CheckSquare, RotateCw, Trash2, Save } from "@lucide/svelte";
+  import { X, CheckSquare, RotateCw, Trash2, Save, FileDown } from "@lucide/svelte";
   import FileDropzone from "../components/FileDropzone.svelte";
   import ToolHeader from "../components/ToolHeader.svelte";
   import ActionButton from "../components/ActionButton.svelte";
@@ -9,6 +9,7 @@
   import PreviewModal from "../components/PreviewModal.svelte";
   import { openPdf, type PdfDocHandle } from "../pdf";
   import { organizePdf, baseName } from "../api";
+  import { askExtractTarget, extractPages, isSamePath } from "../extractPages";
   import { applySelection } from "../selection";
   import { pushToast, pendingFiles } from "../stores";
   import { logActivity } from "../activityStore";
@@ -37,10 +38,12 @@
     return name.slice(0, maxLen - 3) + "...";
   }
 
-  function getSelectionOrder(index: number): number | undefined {
-    const idx = selectedIndices.indexOf(index);
-    return idx >= 0 ? idx + 1 : undefined;
-  }
+  // A new function for every selection, so that the grid redraws the numbers.
+  const orderIn = (indices: number[]) => (index: number): number | undefined => {
+    const pos = indices.indexOf(index);
+    return pos >= 0 ? pos + 1 : undefined;
+  };
+  $: getSelectionOrder = orderIn(selectedIndices);
 
   function handleToggleSelect(index: number) {
     const pos = selectedIndices.indexOf(index);
@@ -146,19 +149,39 @@
     anchor.value = insertPos;
   }
 
-  async function runSave() {
-    if (!doc) return;
-    const output = await save({ filters: [{ name: "PDF", extensions: ["pdf"] }], defaultPath: tr("duzenlenmis.pdf") });
-    if (!output) return;
+  const toPage = (it: GridItem) => ({ source_page: it.page, rotate_delta: it.rotation });
+
+  /** Saves the selected pages in the order of the numbers shown on them. */
+  async function runExtractSelected() {
+    if (!doc || busy || selectedIndices.length === 0) return;
+    const input = doc.path;
+    const pages = selectedIndices.map((i) => toPage(items[i]));
     busy = true;
     try {
-      const pages = items.map((it) => ({ source_page: it.page, rotate_delta: it.rotation }));
-      const result = await organizePdf(doc.path, pages, output);
-      logActivity([baseName(doc.path)], msg("Organize Edildi"), output);
+      const output = await askExtractTarget(input);
+      if (output) await extractPages(input, pages, output);
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** Saves the whole document, whatever is selected. */
+  async function runSave() {
+    if (!doc || busy) return;
+    const input = doc.path;
+    const pages = items.map(toPage);
+    busy = true;
+    try {
+      const output = await save({ filters: [{ name: "PDF", extensions: ["pdf"] }], defaultPath: tr("duzenlenmis.pdf") });
+      if (!output) return;
+      const result = await organizePdf(input, pages, output);
+      logActivity([baseName(input)], msg("Organize Edildi"), output);
       pushToast(tr("Kaydedildi: {name} ({n} sayfa)", { name: baseName(result.outputs[0]), n: result.total_pages }), "success", {
         label: tr("Klasöre Git"),
         path: output,
       });
+      // The page numbers of the grid no longer match a file that was replaced.
+      if (isSamePath(output, input) && doc?.path === input) await load([input]);
     } catch (e) {
       pushToast(tr("Hata: {error}", { error: errorText(e) }), "error");
     } finally {
@@ -189,15 +212,33 @@
       <X size={15} strokeWidth={2.5} />
       {$t("Seçimleri İptal Et ({n})", { n: selectedIndices.length })}
     </button>
-    <ActionButton variant="ghost" label={$t("{angle}° Döndür", { angle: 90 })} disabled={selectedIndices.length === 0} onClick={rotateSelected}>
+    <ActionButton variant="ghost" label={$t("{angle}° Döndür", { angle: 90 })} disabled={busy || selectedIndices.length === 0} onClick={rotateSelected}>
       <RotateCw size={15} />
     </ActionButton>
-    <ActionButton variant="ghost" label={$t("Sil")} disabled={selectedIndices.length === 0} onClick={deleteSelected}>
+    <ActionButton variant="ghost" label={$t("Sil")} disabled={busy || selectedIndices.length === 0} onClick={deleteSelected}>
       <Trash2 size={15} />
     </ActionButton>
-    <ActionButton label={$t("Kaydet")} {busy} disabled={items.length === 0} onClick={runSave}>
-      <Save size={15} />
-    </ActionButton>
+    <div title={$t("Yalnızca seçilen sayfaları, üzerlerindeki sıra numarasına göre yeni bir PDF olarak kaydeder. Açık belge değişmez.")}>
+      <ActionButton
+        variant={selectedIndices.length > 0 ? "primary" : "ghost"}
+        label={$t("Seçilenleri Ayrı PDF Yap ({n})", { n: selectedIndices.length })}
+        disabled={busy || selectedIndices.length === 0}
+        onClick={runExtractSelected}
+      >
+        <FileDown size={15} />
+      </ActionButton>
+    </div>
+    <div title={$t("Seçimden bağımsız olarak belgedeki tüm sayfaları kaydeder.")}>
+      <ActionButton
+        variant={selectedIndices.length > 0 ? "ghost" : "primary"}
+        label={selectedIndices.length > 0 ? $t("Tüm Sayfaları Kaydet ({n})", { n: items.length }) : $t("Kaydet")}
+        {busy}
+        disabled={busy || items.length === 0}
+        onClick={runSave}
+      >
+        <Save size={15} />
+      </ActionButton>
+    </div>
   {/if}
 </ToolHeader>
 

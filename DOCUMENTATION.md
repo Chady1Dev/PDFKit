@@ -1,6 +1,6 @@
 # PDFkit — Teknik Dokümantasyon
 
-> **Sürüm:** 1.2.1 · **Platform:** Windows 10 / 11 (x64) · **Lisans:** AGPL-3.0-or-later
+> **Sürüm:** 1.3.0 · **Platform:** Windows 10 / 11 (x64) · **Lisans:** AGPL-3.0-or-later
 > **Yığın:** Tauri v2 · Rust 2021 (`lopdf`) · Svelte 5 + TypeScript + Vite + TailwindCSS · `pdf.js` · Python (isteğe bağlı dönüştürme motoru)
 
 Bu belge PDFkit'in mimarisini, modüllerini, IPC sözleşmesini ve çekirdek algoritmalarını açıklar. Kullanıcıya yönelik tanıtım için [README-TR.md](README-TR.md) (İngilizce: [README.md](README.md)) dosyasına bakın.
@@ -51,21 +51,17 @@ Tüm PDF işlemleri (birleştirme, ayırma, döndürme, sıkıştırma, şifrele
 
 | Bileşen | Boyut |
 | :--- | ---: |
-| NSIS kurulum paketi (`PDFkit_1.2.1_x64-setup.exe`) | ~6 MB |
-| MSI kurulum paketi (`PDFkit_1.2.1_x64_tr-TR.msi`) | ~8 MB |
+| NSIS kurulum paketi (`PDFkit_1.3.0_x64-setup.exe`) | ~6 MB |
+| MSI kurulum paketi (`PDFkit_1.3.0_x64_tr-TR.msi`) | ~8 MB |
 | Kurulu uygulama (`pdfkit.exe` + `scripts/`) | ~18 MB |
 | Python yorumlayıcısı (isteğe bağlı) | ~100–150 MB |
-| Dönüştürme paketleri: PPTX / XLSX / TXT için | ~82 MB |
-| Dönüştürme paketleri: DOCX için ek | ~186 MB |
-
-> DOCX dönüşümünü sağlayan `pdf2docx`, bağımlılık olarak `opencv-python-headless` (~112 MB) ve `numpy` (~52 MB) getirir. Tüm dönüştürme yığını (Python + paketler) yaklaşık **400 MB** yer kaplar.
+| Dönüştürme paketleri (`pymupdf`, `python-pptx`, `xlsxwriter` ve bağımlılıkları) | ~145 MB |
 
 ### 2.3. Python Bağımlılıkları
 
 | Paket | Kullanıldığı motor |
 | :--- | :--- |
 | `pymupdf` | Tüm motorlar (PDF okuma, metin/geometri çıkarımı) |
-| `pdf2docx`, `python-docx` | DOCX |
 | `python-pptx` | PPTX |
 | `xlsxwriter` | XLSX |
 
@@ -73,17 +69,22 @@ Kurulum:
 
 ```powershell
 winget install -e --id Python.Python.3.13
-py -m pip install pymupdf pdf2docx python-docx python-pptx xlsxwriter
+py -m pip install --no-deps pymupdf
+py -m pip install python-pptx xlsxwriter
 ```
+
+`--no-deps`, yeni PyMuPDF sürümlerinin istediği ama motorun kullanmadığı yaklaşık 140 MB'lık ek paketlerin inmesini önler.
 
 İnternet erişimi olmayan makineler için paketler başka bir makinede indirilip taşınabilir:
 
 ```powershell
 # İnternet erişimi olan makinede
-py -m pip download pymupdf pdf2docx python-docx python-pptx xlsxwriter -d .\wheels
+py -m pip download --no-deps pymupdf -d .\wheels
+py -m pip download python-pptx xlsxwriter -d .\wheels
 
 # Hedef makinede (çevrimdışı)
-py -m pip install --no-index --find-links .\wheels pymupdf pdf2docx python-docx python-pptx xlsxwriter
+py -m pip install --no-index --find-links .\wheels --no-deps pymupdf
+py -m pip install --no-index --find-links .\wheels python-pptx xlsxwriter
 ```
 
 > Hedef makinedeki Python sürümü ve mimarisi, paketlerin indirildiği makineyle aynı olmalıdır.
@@ -92,8 +93,8 @@ py -m pip install --no-index --find-links .\wheels pymupdf pdf2docx python-docx 
 
 | Format | Python varsa | Python yoksa |
 | :--- | :--- | :--- |
-| DOCX | `pdf2docx` ile yüksek sadakatli dönüşüm | Hata döner |
-| PPTX | Geometrik analizli slayt inşası | Hata döner |
+| DOCX | Ortak sayfa analizi + Word yazıcısı | Hata döner |
+| PPTX | Ortak sayfa analizi + PowerPoint yazıcısı | Hata döner |
 | XLSX | `pymupdf` + `xlsxwriter` | Rust içinde, metin tabanlı OpenXML üretimi |
 | TXT | `pymupdf` ile metin çıkarımı | Rust içinde, `pdf.js` metin katmanından üretim |
 
@@ -141,8 +142,8 @@ Aynı denetimler her gönderimde `.github/workflows/ci.yml` ile GitHub üzerinde
 | Dosya | Açıklama |
 | :--- | :--- |
 | `src-tauri/target/release/pdfkit.exe` | Taşınabilir çalıştırılabilir dosya |
-| `src-tauri/target/release/bundle/nsis/PDFkit_1.2.1_x64-setup.exe` | Kurulum sihirbazı |
-| `src-tauri/target/release/bundle/msi/PDFkit_1.2.1_x64_tr-TR.msi` | Kurumsal dağıtım paketi |
+| `src-tauri/target/release/bundle/nsis/PDFkit_1.3.0_x64-setup.exe` | Kurulum sihirbazı |
+| `src-tauri/target/release/bundle/msi/PDFkit_1.3.0_x64_tr-TR.msi` | Kurumsal dağıtım paketi |
 
 > MSI üretimi için `tauri.conf.json` içindeki `bundle.targets` listesinde `"msi"` bulunmalıdır.
 
@@ -203,7 +204,7 @@ graph TD
 
 **Svelte 5:** Sanal DOM katmanı olmadan derlenen reaktif bileşenler, sürekli kaydırmalı çok sayfalı tuval görünümünde düşük ek yük sağlar.
 
-**Python alt süreci:** PDF'ten Office formatlarına dönüşüm; font metrikleri, satır kümeleme ve tablo algılama gibi geometri analizleri gerektirir. Bu alanda olgun kütüphaneler (`PyMuPDF`, `pdf2docx`, `python-pptx`) Python ekosisteminde bulunur. Motor ayrı bir süreçte çalıştığı için çökmesi veya iptal edilmesi ana uygulamayı etkilemez.
+**Python alt süreci:** PDF'ten Office formatlarına dönüşüm; font metrikleri, satır kümeleme ve tablo algılama gibi geometri analizleri gerektirir. Bu alanda olgun kütüphaneler (`PyMuPDF`, `python-pptx`) Python ekosisteminde bulunur. Motor ayrı bir süreçte çalıştığı için çökmesi veya iptal edilmesi ana uygulamayı etkilemez.
 
 ---
 
@@ -257,6 +258,7 @@ PDFKit/
 │   │   └── python_engine/                # Motorun tek kopyası; testler de bunu kullanır
 │   │       ├── dispatcher.py             # Format yönlendirici (lazy import)
 │   │       ├── common/                   # Doğrulama, ilerleme, hata çıktısı
+│   │       ├── layout/                   # Word ve PowerPoint'in ortak sayfa analizi
 │   │       └── converters/{docx,pptx,xlsx,txt}/
 │   ├── tests/                            # Bütünleşik testler ve örnek dosyalar
 │   └── src/
@@ -497,56 +499,36 @@ sequenceDiagram
 
 ### 8.2. Motor Yapısı
 
-`dispatcher.py` girdiyi doğrular ve yalnızca istenen formatın motorunu içe aktarır (lazy import). Böylece örneğin PPTX dönüşümü için `pdf2docx` ve bağımlılıkları yüklenmez.
+`dispatcher.py` girdiyi doğrular ve yalnızca istenen formatın motorunu içe aktarır (lazy import). Böylece örneğin Word dönüşümü için `python-pptx` yüklenmez.
 
 | Motor | Kütüphaneler | Yaklaşım |
 | :--- | :--- | :--- |
-| `docx` | `pdf2docx`, `python-docx`, `pymupdf` | `pdf2docx` dönüştürücüsü + çalışma zamanı yamaları |
-| `pptx` | `pymupdf`, `python-pptx` | Sayfa analizi → ara temsil (IR) → slayt inşası |
+| `docx` | `pymupdf` | Ortak analiz → sayfa modeli → Word paketi |
+| `pptx` | `pymupdf`, `python-pptx` | Ortak analiz → sayfa modeli → slaytlar |
 | `xlsx` | `pymupdf`, `xlsxwriter` | Tablo/metin çıkarımı → çalışma sayfası |
 | `txt` | `pymupdf` | Okuma sırasına göre metin çıkarımı |
 
-### 8.3. DOCX: Çalışma Zamanı Yamaları (`converters/docx/patches.py`)
+### 8.3. Ortak Sayfa Analizi (`layout/`)
 
-**`patch_docx_table_performance`:** `python-docx` içinde `Table._cells` özelliği her `table.cell(r, c)` çağrısında tablonun tüm hücre ızgarasını XML üzerinden yeniden hesaplar. Kenarlık çizimi gibi hücre başına çok sayıda çağrı yapan işlemlerde bu, tablo boyutuyla karesel büyüyen bir maliyete dönüşür. Yama, ızgarayı tablo nesnesi başına bir kez hesaplayıp önbelleğe alır:
-
-```python
-def patch_docx_table_performance():
-    from docx.table import Table
-    orig_cells = Table._cells.fget
-
-    def fast_cells(self):
-        cache = getattr(self, "_cached_cells_grid", None)
-        if cache is None:
-            cache = orig_cells(self)
-            self._cached_cells_grid = cache
-        return cache
-
-    Table._cells = property(fast_cells)
-```
-
-İlk erişimden sonra hücre araması sabit zamanlı hale gelir. Tablolu 8 sayfalık bir sınav belgesi üzerindeki ölçümde dönüşüm süresi dakikalardan ~8 saniyeye inmiştir.
-
-**`patch_pdf2docx_unicode`:** Türkçe karakterlerde kelime sınırlarının ve Unicode eşleşmelerinin korunmasını sağlar.
-
-**`patch_pdf2docx_layout_protection`:** Karmaşık düzenlerde sayfa yapısının bozulmasını önler.
-
-**`StreamProgressHandler`:** `pdf2docx` log kayıtlarını yakalayıp sayfa bazlı JSON ilerleme satırlarına çevirir.
-
-### 8.4. PPTX: Geometrik Yeniden İnşa (`converters/pptx/`)
+Word ve PowerPoint aynı analizi ve aynı kuralları kullanır. Kurallar [Dönüşüm Kuralları](docs/DONUSUM_KURALLARI.md) belgesindedir; koddaki `F1`, `T2`, `R3` gibi numaralar o belgeye işaret eder.
 
 | Dosya | Sorumluluk |
 | :--- | :--- |
-| `analyzer.py` | `PageAnalyzer`: metin parçaları, fontlar, görseller, tablolar ve şekillerin çıkarımı |
-| `ir.py` | Ara temsil: `Page`, `TextBlock`, `TextLine`, `TextSpan`, `Table`, `Shape`, `Diagram` |
-| `layout.py` | Satır kümeleme, blok gruplama, sütun ayrımı tespiti, tire birleştirme, metin kutusu ölçüleri |
-| `quality.py` | `QualityAuditor`: IR üzerinde tutarlılık denetimi ve otomatik düzeltme |
-| `pptx_builder.py` | `PptxSlideBuilder`: IR'dan konumlandırılmış metin kutuları, tablolar ve görseller üretir |
+| `model.py` | Analiz ile yazıcılar arasındaki sözleşme: sayfa, sütun, paragraf, tablo, resim, şekil, serbest metin |
+| `analyze.py` | Akışı yönetir; çözülemeyen bölge belgeyi durdurmaz, metin kutusu veya resim olarak aktarılır |
+| `fonts.py`, `symbols.py` | Her yazı tipini Arial, Times New Roman veya Courier New'a çevirir, satırı PDF'teki genişliğine sığdırır |
+| `text.py`, `marks.py` | Karakterlerden satır kurar; altı çizili, vurgu ve bağlantıları bulur |
+| `paragraphs.py` | Paragraf, hizalama, liste, satır sonu |
+| `regions.py` | Sütunlar, okuma sırası, üst ve alt bilgi |
+| `tables.py` | Çizgili ve çizgisiz tablolar, birleşik hücreler |
+| `graphics.py` | Resim, kırpma, çizim, katman sırası, filigran |
 
-Önemli adımlar:
-- Slayt boyutu ilk sayfanın boyutundan türetilir; çok büyük veya çok küçük sayfalar ölçeklenir.
-- Yapı ağacı (`StructTreeRoot`) ve `/ActualText` / `/MCID` işaretleri bellek içinde etkisizleştirilir; böylece erişilebilirlik metinleri slaytlarda "hayalet" metin olarak görünmez.
-- Açılı (çapraz) metinler sütun algılamasından izole edilir; iki sütunlu sayfalar dikey eksene göre iki bağımsız metin akışına bölünür.
+### 8.4. Yazıcılar (`converters/docx/`, `converters/pptx/`)
+
+Yazıcılar PDF'e bakmaz, yalnızca modeli yazar.
+
+- **Word:** Her PDF sayfası kendi boyutunda bir bölümdür. Metin gerçek paragraflar ve sütunlarla akar, resim ve şekiller sayfadaki yerine sabitlenir. Tekrarlanan üst ve alt bilgi Word'ün kendi üst/alt bilgi alanına yazılır.
+- **PowerPoint:** Her sayfa bir slayttır. Bir sunumda tek slayt boyutu olabildiği için farklı boyuttaki sayfalar oranı bozulmadan küçültülüp ortalanır. Yatay harf ölçeği bulunmadığından satır genişliği harf aralığı ve punto ile tutturulur.
 
 ### 8.5. Rust Yedek Üreticileri (`conversion/*.rs`)
 
@@ -657,7 +639,7 @@ Arayüzün kaynak dili Türkçedir ve Türkçe metin aynı zamanda çeviri anaht
 
 ### 10.5. Kurallar
 
-1. **Dönüştürme motorunu regresyona karşı test edin.** `pdf2docx_engine.py` ve `python_engine/` üzerindeki her değişiklikte iki sütunlu ve tablolu bir örnek belgeyle dönüşümü doğrulayın.
+1. **Dönüştürme motorunu regresyona karşı test edin.** `python_engine/` üzerindeki her değişiklikte farklı türde belgelerle (iki sütun, tablo, resim, liste) dönüşümü doğrulayın ve [Dönüşüm Kuralları](docs/DONUSUM_KURALLARI.md) belgesine uyun.
 2. **Şekil seçimi kenar odaklı kalmalı.** `geometry.ts` içindeki isabet testi dolgusuz şekillerde iç alanı yakalamamalıdır.
 3. **Belgeler kısa ömürlü olmalı.** `lopdf::Document` nesneleri komut sonunda kapsam dışına çıkmalıdır.
 4. **Ağ erişimi eklemeyin.** CSP'yi gevşetmek veya ağ kütüphanesi eklemek projenin temel güvenlik taahhüdünü bozar.

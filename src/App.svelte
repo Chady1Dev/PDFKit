@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getVersion } from "@tauri-apps/api/app";
   import { onMount, onDestroy, type Component } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
@@ -247,6 +248,9 @@
     { id: "tr", name: "Türkçe" }, // i18n-ignore
     { id: "en", name: "English" },
   ];
+
+  let appVersion = "";
+  getVersion().then((version) => (appVersion = version)).catch(() => {});
 </script>
 
 <svelte:window on:keydown|capture={handleGlobalKeyDown} />
@@ -354,6 +358,12 @@
         </div>
       </div>
     </div>
+
+    {#if appVersion}
+      <p class="-mt-1.5 mb-2 px-4 text-[10px] leading-none text-zinc-400 dark:text-zinc-600">
+        {$t("Sürüm: {version}", { version: appVersion })}
+      </p>
+    {/if}
   </nav>
 
   <main class="flex min-w-0 flex-1 flex-col overflow-hidden {$currentView === 'editor' ? 'p-0' : $currentView === 'compare' ? 'overflow-hidden p-4' : 'overflow-y-auto p-6'}">

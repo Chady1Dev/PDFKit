@@ -177,6 +177,40 @@ fn organizing_keeps_inherited_rotation_and_size() {
     }
 }
 
+/// "Save the selected pages as a new PDF": some pages, in the order they were
+/// selected, each with its own rotation; the source file stays as it is.
+#[test]
+fn selected_pages_in_order_with_their_rotation() {
+    let ws = workspace("selected");
+    let source = save(&ws, "source.pdf", document("S", 6));
+    let before = std::fs::read(&source).unwrap();
+    let out = ws.join("out.pdf");
+    let order = [(5, 270), (2, 0), (4, 90)];
+    let pages = order.map(|(source_page, rotate_delta)| OrganizePage { source_page, rotate_delta });
+    let result = run(commands::organize::organize_pdf(text(&source), pages.into(), text(&out))).unwrap();
+    assert_eq!(result.total_pages, 3);
+    assert_eq!(std::fs::read(&source).unwrap(), before);
+
+    let doc = Document::load(&out).unwrap();
+    let pages = doc.get_pages();
+    assert_eq!(pages.len(), 3);
+    // The pages inherit a rotation of 90 degrees.
+    for (number, label, rotation) in [(1, "S5", 0), (2, "S2", 90), (3, "S4", 180)] {
+        assert_eq!(doc.extract_text(&[number]).unwrap().trim(), label);
+        let page = doc.get_dictionary(pages[&number]).unwrap();
+        let found = page.get(b"Rotate").and_then(Object::as_i64).unwrap_or(0);
+        assert_eq!(found, rotation, "page {label}");
+    }
+
+    // Selecting nothing, or a protected file, is an error and writes no file.
+    let none = ws.join("none.pdf");
+    assert!(run(commands::organize::organize_pdf(text(&source), vec![], text(&none))).is_err());
+    let locked = with_inline_encryption(&ws, "u", "o");
+    let first = vec![OrganizePage { source_page: 1, rotate_delta: 0 }];
+    assert!(run(commands::organize::organize_pdf(text(&locked), first, text(&none))).is_err());
+    assert!(!none.exists());
+}
+
 /// Encrypts a document, then moves the encryption dictionary into the trailer
 /// as MuPDF writes it.
 fn with_inline_encryption(ws: &Path, user: &str, owner: &str) -> PathBuf {

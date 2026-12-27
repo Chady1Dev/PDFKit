@@ -57,7 +57,6 @@ export const tools: Record<string, Translation> = {
   "Özel Aralık:": "Custom range:",
   "örn. 1-3, 5-8": "e.g. 1-3, 5-8",
   "1 ile {n} arasında sayfa veya aralık yazın": "Enter pages or ranges from 1 to {n}",
-  "Lütfen çıkarılacak sayfaları seçin.": "Select the pages to extract.",
   "{stem}_secilen_sayfalar.pdf": "{stem}_selected_pages.pdf",
   "{n} sayfa içeren PDF başarıyla kaydedildi: {name}": {
     one: "PDF with {n} page saved: {name}",
@@ -67,6 +66,8 @@ export const tools: Record<string, Translation> = {
     one: "{n} PDF file created: {name}",
     other: "{n} PDF files created: {name}",
   },
+  "Seçilen sayfalar açık belgenin üzerine kaydedilemez. Farklı bir dosya adı seçin.":
+    "The selected pages cannot be saved over the open document. Choose a different file name.",
   "Sayfalar Ayrıldı (Tek PDF)": "Pages split (single PDF)",
   "Sayfalar Ayrıldı (Klasöre)": "Pages split (to folder)",
 
@@ -88,6 +89,12 @@ export const tools: Record<string, Translation> = {
   "Sayfaları döndürün, sıralayın veya silin · Onay kutusuyla çoklu seçim yapın":
     "Rotate, reorder or delete pages · Use the checkboxes to select several",
   "Düzenlenecek PDF'i sürükleyin veya seçin": "Drop the PDF to organize here or click to choose",
+  "Seçilenleri Ayrı PDF Yap ({n})": "Save selected as new PDF ({n})",
+  "Yalnızca seçilen sayfaları, üzerlerindeki sıra numarasına göre yeni bir PDF olarak kaydeder. Açık belge değişmez.":
+    "Saves only the selected pages as a new PDF, in the order of the numbers shown on them. The open document does not change.",
+  "Tüm Sayfaları Kaydet ({n})": "Save all pages ({n})",
+  "Seçimden bağımsız olarak belgedeki tüm sayfaları kaydeder.":
+    "Saves all pages of the document, whatever is selected.",
   "duzenlenmis.pdf": "organized.pdf",
   "Organize Edildi": "Organized",
 

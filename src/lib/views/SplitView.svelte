@@ -1,13 +1,14 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { open, save } from "@tauri-apps/plugin-dialog";
+  import { open } from "@tauri-apps/plugin-dialog";
   import FileDropzone from "../components/FileDropzone.svelte";
   import ToolHeader from "../components/ToolHeader.svelte";
   import ActionButton from "../components/ActionButton.svelte";
   import ThumbnailGrid, { type GridItem } from "../components/ThumbnailGrid.svelte";
   import PreviewModal from "../components/PreviewModal.svelte";
   import { openPdf, type PdfDocHandle } from "../pdf";
-  import { splitPdf, organizePdf, baseName, type PageRange } from "../api";
+  import { splitPdf, baseName, type PageRange } from "../api";
+  import { askExtractTarget, extractPages } from "../extractPages";
   import { pushToast, pendingFiles } from "../stores";
   import { logActivity } from "../activityStore";
   import { errorText, msg, t, tr } from "../i18n";
@@ -89,31 +90,15 @@
   $: effectiveRanges =
     customRanges ?? [...selection].sort((a, b) => a - b).map((i) => ({ start: i + 1, end: i + 1 }));
 
-  // 1. Extract selected pages into a single PDF
+  // 1. Extract selected pages into a single PDF, in document order
   async function extractSelectedToSinglePdf() {
-    if (!doc || selection.size === 0) {
-      pushToast(tr("Lütfen çıkarılacak sayfaları seçin."), "info");
-      return;
-    }
-    const sortedPages = [...selection].sort((a, b) => a - b).map((i) => i + 1);
-    const stem = baseName(doc.path).replace(/\.pdf$/i, "");
-    const output = await save({
-      filters: [{ name: "PDF", extensions: ["pdf"] }],
-      defaultPath: tr("{stem}_secilen_sayfalar.pdf", { stem }),
-    });
-    if (!output) return;
-
+    if (!doc || busy || selection.size === 0) return;
+    const input = doc.path;
+    const pages = [...selection].sort((a, b) => a - b).map((i) => ({ source_page: i + 1, rotate_delta: 0 }));
     busy = true;
     try {
-      const organizePayload = sortedPages.map((p) => ({ source_page: p, rotate_delta: 0 }));
-      const result = await organizePdf(doc.path, organizePayload, output);
-      logActivity([baseName(doc.path)], msg("Sayfalar Ayrıldı (Tek PDF)"), output);
-      pushToast(tr("{n} sayfa içeren PDF başarıyla kaydedildi: {name}", { n: result.total_pages, name: baseName(output) }), "success", {
-        label: tr("Klasöre Git"),
-        path: output,
-      });
-    } catch (e) {
-      pushToast(tr("Hata: {error}", { error: errorText(e) }), "error");
+      const output = await askExtractTarget(input);
+      if (output) await extractPages(input, pages, output);
     } finally {
       busy = false;
     }

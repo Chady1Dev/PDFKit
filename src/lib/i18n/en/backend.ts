@@ -3,8 +3,8 @@ import type { Translation } from "../index";
 /** Errors of the conversion engine. They arrive alone or behind a "... dönüştürme hatası: " prefix. */
 const engineErrors: Record<string, string> = {
   "Dönüştürme modülü scripti bulunamadı": "The conversion module script was not found",
-  "Gelişmiş motor başlatılamadı. Word ve PowerPoint dönüşümleri için sisteminizde Python 3.10+ ve gerekli kütüphanelerin (pymupdf, pdf2docx, python-docx, python-pptx, xlsxwriter) kurulu olduğundan emin olun.":
-    "The advanced engine could not be started. For Word and PowerPoint conversions, make sure Python 3.10+ and the required libraries (pymupdf, pdf2docx, python-docx, python-pptx, xlsxwriter) are installed.",
+  "Gelişmiş motor başlatılamadı. Word ve PowerPoint dönüşümleri için sisteminizde Python 3.10+ ve gerekli kütüphanelerin (pymupdf, python-pptx, xlsxwriter) kurulu olduğundan emin olun.":
+    "The advanced engine could not be started. For Word and PowerPoint conversions, make sure Python 3.10+ and the required libraries (pymupdf, python-pptx, xlsxwriter) are installed.",
   "Girdi PDF yolu belirtilmedi.": "No input PDF path was given.",
   "Çıktı dosya yolu belirtilmedi.": "No output file path was given.",
   "Hedef dosya başka bir programda açık (!)": "The target file is open in another program (!)",

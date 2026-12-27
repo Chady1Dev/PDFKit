@@ -1,20 +1,18 @@
 """
 PPTX Converter Engine
-Powered by PyMuPDF and python-pptx (100% Offline / Local-first).
-High-fidelity general-purpose reconstruction via PageIR, geometric analysis,
-active healing, and precise slide builder.
+Writes the page model of layout/analyze.py as slides, one per page (100% offline).
+The rules are in docs/DONUSUM_KURALLARI.md.
 """
 
-from typing import List, Optional
-from pptx import Presentation
-from pptx.util import Pt
+from collections import Counter
+from typing import List, Optional, Tuple
+
 from python_engine.common.errors import emit_error
 from python_engine.common.input_validation import validate_input_pdf, validate_output_path
-from python_engine.common.progress import emit_progress, emit_success
-from .analyzer import PageAnalyzer
-from .ir import safe_float
-from .pptx_builder import PptxSlideBuilder
-from .quality import QualityAuditor
+from python_engine.common.progress import clean_xml_text, emit_progress, emit_success
+from python_engine.layout.model import Document, Page
+
+MIN_SLIDE, MAX_SLIDE = 72.0, 4032.0  # PowerPoint allows slides of 1 to 56 inches
 
 
 def convert_pdf_to_pptx(
@@ -24,8 +22,7 @@ def convert_pdf_to_pptx(
     **kwargs,
 ) -> int:
     """
-    Converts PDF pages into 100% compliant Microsoft PowerPoint (.pptx) presentation
-    with all images, native tables, diagrams, and exact positioned text boxes.
+    Converts PDF pages (0-based indices, all when None) to a PowerPoint presentation.
     Returns 0 on success, non-zero on error.
     """
     try:
@@ -34,86 +31,59 @@ def convert_pdf_to_pptx(
 
         import pymupdf
 
-        doc = pymupdf.open(input_pdf)
+        from python_engine.layout.analyze import analyze_document
 
-        # ADIM 1: In-memory deletion of StructTreeRoot/ActualText and StructParents to kill ghost alt-text
-        try:
-            cat_xref = doc.pdf_catalog()
-            if cat_xref:
-                doc.xref_del_key(cat_xref, "StructTreeRoot")
-                doc.xref_del_key(cat_xref, "MarkInfo")
-            for p in doc:
-                doc.xref_del_key(p.xref, "StructParents")
-        except Exception:
-            pass
+        def report(done: int, total: int) -> None:
+            emit_progress(done, total, int(done / max(1, total) * 95), "pptx_page")
 
-        target_indices = pages if pages is not None else list(range(len(doc)))
-        total_pages = len(target_indices)
-        emit_progress(0, total_pages, 0, "start")
+        with pymupdf.open(input_pdf) as pdf:
+            wanted = range(len(pdf)) if pages is None else pages
+            wanted = [n for n in wanted if 0 <= n < len(pdf)]
+            total = len(wanted)
+            emit_progress(0, total, 0, "start")
+            document = analyze_document(pdf, wanted, report)
+        write_presentation(document, output_pptx)
 
-        prs = Presentation()
-        blank_layout = prs.slide_layouts[6]
-
-        # Universal slide dimensions and scale calculation
-        scale = 1.0
-        if total_pages > 0 and 0 <= target_indices[0] < len(doc):
-            first_p = doc[target_indices[0]]
-            raw_w = max(1.0, float(first_p.rect.width))
-            raw_h = max(1.0, float(first_p.rect.height))
-            max_dim, min_dim = max(raw_w, raw_h), min(raw_w, raw_h)
-            if max_dim > 3600.0:
-                scale = 3600.0 / max_dim
-            elif min_dim < 200.0:
-                scale = 720.0 / max_dim
-            else:
-                scale = 1.0
-            slide_w = raw_w * scale
-            slide_h = raw_h * scale
-            prs.slide_width = Pt(slide_w)
-            prs.slide_height = Pt(slide_h)
-
-        for idx, page_num in enumerate(target_indices):
-            if not (0 <= page_num < len(doc)):
-                continue
-
-            page = doc[page_num]
-
-            # In-memory stream cleaning: neutralize /MCID and /ActualText to prevent ghost alt-texts (Figure 3 'e Quiz...' fix)
-            for c_xref in page.get_contents():
-                try:
-                    stream_bytes = doc.xref_stream(c_xref)
-                    if stream_bytes and (b"/MCID" in stream_bytes or b"/ActualText" in stream_bytes):
-                        cleaned = (
-                            stream_bytes
-                            .replace(b"/MCID", b"/IGNR")
-                            .replace(b"/ActualText", b"/IGNR_AT")
-                        )
-                        doc.update_stream(c_xref, cleaned)
-                except Exception:
-                    pass
-
-            # 1. Page Analysis and IR extraction (with universal scale & origin)
-            analyzer = PageAnalyzer(page, page_num + 1, scale=scale)
-            page_ir = analyzer.analyze()
-
-            # 2. Quality Audit and Active Healing
-            _ = QualityAuditor.audit_and_heal(page_ir)
-
-            # 3. Add PowerPoint slide and render elements
-            slide = prs.slides.add_slide(blank_layout)
-            builder = PptxSlideBuilder(slide, page_ir)
-            builder.build()
-
-            pct = int(((idx + 1) / total_pages) * 100)
-            emit_progress(idx + 1, total_pages, pct, "pptx_page")
-
-        prs.save(output_pptx)
-        doc.close()
-
-        emit_progress(total_pages, total_pages, 100, "done")
+        emit_progress(total, total, 100, "done")
         emit_success(output_pptx)
         return 0
 
     except Exception as exc:
         emit_error(str(exc))
         return 1
+
+
+def slide_size(pages: List[Page]) -> Tuple[float, float]:
+    """A presentation has one slide size: that of most pages, the first one when equal."""
+    if not pages:
+        return 960.0, 540.0
+    sizes = Counter((round(p.width, 1), round(p.height, 1)) for p in pages)
+    width, height = sizes.most_common(1)[0][0]
+    width, height = max(1.0, width), max(1.0, height)
+    scale = min(1.0, MAX_SLIDE / max(width, height))
+    scale = max(scale, min(MIN_SLIDE / min(width, height), MAX_SLIDE / max(width, height)))
+    return max(MIN_SLIDE, width * scale), max(MIN_SLIDE, height * scale)
+
+
+def write_presentation(document: Document, output_pptx: str) -> None:
+    """Writes the document model to a file."""
+    from pptx import Presentation
+
+    from .fit import relax_spacing
+    from .slide import SlideWriter, moved_page
+    from .text import emu
+
+    relax_spacing(document)
+    presentation = Presentation()
+    width, height = slide_size(document.pages)
+    presentation.slide_width, presentation.slide_height = emu(width), emu(height)
+    blank = presentation.slide_layouts[6]
+    for page in document.pages:
+        slide = presentation.slides.add_slide(blank)
+        scale = min(width / max(1.0, page.width), height / max(1.0, page.height))
+        dx, dy = (width - page.width * scale) / 2, (height - page.height * scale) / 2
+        if abs(scale - 1) > 0.002 or abs(dx) > 0.5 or abs(dy) > 0.5:
+            page = moved_page(page, scale, dx, dy)
+        SlideWriter(slide, page).write()
+    presentation.core_properties.title = clean_xml_text(document.title)[:255]
+    presentation.save(output_pptx)

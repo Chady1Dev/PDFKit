@@ -30,6 +30,7 @@ export const common: Record<string, Translation> = {
   "PDF Karşılaştır": "Compare PDFs",
   "Birleştir": "Merge",
   "Ayır": "Split",
+  "Sürüm: {version}": "Version: {version}",
   "Organize Et": "Organize",
   "Sıkıştır": "Compress",
   "Dönüştür": "Convert",
