@@ -24,6 +24,23 @@ pub async fn export_office_document(
     language: Option<String>,
     pages: Vec<PageTextData>,
 ) -> Result<(), PdfError> {
+    // Conversions run for seconds to minutes; keep them off the async runtime threads.
+    tauri::async_runtime::spawn_blocking(move || {
+        export_office_document_sync(app, input_path, output_path, format, doc_title, language, pages)
+    })
+    .await
+    .map_err(|e| PdfError::TaskJoin(e.to_string()))?
+}
+
+fn export_office_document_sync(
+    app: tauri::AppHandle,
+    input_path: Option<String>,
+    output_path: String,
+    format: String,
+    doc_title: String,
+    language: Option<String>,
+    pages: Vec<PageTextData>,
+) -> Result<(), PdfError> {
     CANCELLATION_REQUESTED.store(false, Ordering::SeqCst);
     let path = Path::new(&output_path);
     crate::pdfutil::validate_output_path(path, &["docx", "pptx", "xlsx", "txt"])?;

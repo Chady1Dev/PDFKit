@@ -4,7 +4,7 @@
 use image::{ImageFormat, Rgba, RgbaImage};
 use lopdf::{Dictionary, Document, Object, Stream};
 use pdfkit_lib::commands::compare::{
-    self, cancel_comparison, compare_page_rasters, compare_pdf_files,
+    self, cancel_comparison, compare_pdf_files,
     compare_pdf_files_with_progress, export_comparison_report, request_cancel_comparison,
     reset_cancel_flag, ChangeCategory, ChangeKind, ChangeLayer, CompareMode, CompareOptions,
     EnrichedPageData, EnrichedTextSpan, NormalizationOptions, PageMatchStatus,
@@ -792,7 +792,7 @@ fn scenario_14_geometry_rotation_cropbox_and_size_differences() {
     // Also verify visual raster comparison flags geometry incompatibility without crashing
     let img1 = RgbaImage::from_pixel(100, 140, Rgba([255, 255, 255, 255]));
     let img2 = RgbaImage::from_pixel(140, 100, Rgba([255, 255, 255, 255]));
-    let raster_res = block_on(compare_page_rasters(RasterCompareRequest {
+    let raster_res = compare::visual_diff::compare_page_pngs(&RasterCompareRequest {
         left_page: 1,
         right_page: 1,
         left_png: png_bytes_from_rgba(&img1),
@@ -802,7 +802,7 @@ fn scenario_14_geometry_rotation_cropbox_and_size_differences() {
         tolerance: 24,
         ignore_antialiasing: true,
         exclude_rects_pt: vec![],
-    }))
+    })
     .unwrap();
     assert!(!raster_res.geometry_compatible);
     assert!(raster_res.geometry_warning.is_some());

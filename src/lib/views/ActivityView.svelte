@@ -4,6 +4,7 @@
   import { activityLogs, clearActivityLogs, type ActivityLog } from "../activityStore";
   import { revealInExplorer, baseName } from "../api";
   import { pushToast } from "../stores";
+  import { errorText, locale, localeTag, t, tr } from "../i18n";
   import {
     History, Trash2, FolderOpen, ChevronLeft, ChevronRight,
     FileText, Calendar, CheckCircle2, Clock
@@ -25,30 +26,31 @@
     try {
       await revealInExplorer(path);
     } catch (e) {
-      pushToast(`Dosya konumu açılamadı: ${e}`, "error");
+      pushToast(tr("Dosya konumu açılamadı: {error}", { error: errorText(e) }), "error");
     }
   }
 
   function handleClear() {
-    if (confirm("Son işlemler geçmişini temizlemek istediğinizden emin misiniz?")) {
+    if (confirm(tr("Son işlemler geçmişini temizlemek istediğinizden emin misiniz?"))) {
       clearActivityLogs();
       currentPage = 1;
-      pushToast("İşlem geçmişi başarıyla temizlendi.", "info");
+      pushToast(tr("İşlem geçmişi başarıyla temizlendi."), "info");
     }
   }
 </script>
 
 <ToolHeader
-  title="Son Değişiklikler"
-  description="Bu cihazda ve oturumunuzda gerçekleştirdiğiniz PDF işlemlerinin yerel kayıt listesi."
+  title={$t("Son Değişiklikler")}
+  description={$t("Bu cihazda ve oturumunuzda gerçekleştirdiğiniz PDF işlemlerinin yerel kayıt listesi.")}
 >
   {#if totalLogs > 0}
     <ActionButton
       variant="ghost"
-      label="Son İşlemler Listesini Temizle"
-      icon={Trash2}
+      label={$t("Son İşlemler Listesini Temizle")}
       onClick={handleClear}
-    />
+    >
+      <Trash2 size={15} />
+    </ActionButton>
   {/if}
 </ToolHeader>
 
@@ -57,9 +59,9 @@
     <div class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 dark:bg-indigo-950 dark:text-indigo-400">
       <History size={28} />
     </div>
-    <h3 class="text-base font-semibold text-zinc-900 dark:text-zinc-100">Henüz Kayıtlı Bir İşlem Yok</h3>
+    <h3 class="text-base font-semibold text-zinc-900 dark:text-zinc-100">{$t("Henüz Kayıtlı Bir İşlem Yok")}</h3>
     <p class="mt-1 max-w-sm text-xs text-zinc-500 dark:text-zinc-400">
-      PDF düzenleme, birleştirme, ayırma veya dönüştürme işlemlerini tamamlayıp kaydettiğinizde, yapılan işlemler burada listelenecektir.
+      {$t("PDF düzenleme, birleştirme, ayırma veya dönüştürme işlemlerini tamamlayıp kaydettiğinizde, yapılan işlemler burada listelenecektir.")}
     </p>
   </div>
 {:else}
@@ -77,27 +79,30 @@
               <p class="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
                 {#if log.files.length === 1}
                   <span class="font-bold text-zinc-900 dark:text-zinc-100">{log.files[0]}</span>
-                  dosyasına
+                  {$t("dosyasına")}
                   <span class="inline-flex items-center rounded-md bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700 dark:bg-indigo-950/90 dark:text-indigo-300">
-                    {log.action}
+                    {$t(log.action)}
                   </span>
-                  işlemi uygulandı.
+                  {$t("işlemi uygulandı.")}
                 {:else}
                   <span class="font-bold text-zinc-900 dark:text-zinc-100">
-                    {log.files.slice(0, 2).join(", ")}{log.files.length > 2 ? ` (+${log.files.length - 2} dosya)` : ""}
+                    {log.files.slice(0, 2).join(", ")}{log.files.length > 2 ? ` ${$t("(+{n} dosya)", { n: log.files.length - 2 })}` : ""}
                   </span>
-                  dosyalarına
+                  {$t("dosyalarına")}
                   <span class="inline-flex items-center rounded-md bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700 dark:bg-indigo-950/90 dark:text-indigo-300">
-                    {log.action}
+                    {$t(log.action)}
                   </span>
-                  işlemi uygulandı.
+                  {$t("işlemi uygulandı.")}
                 {/if}
               </p>
 
               {#if log.outputPath}
                 <span class="mt-0.5 truncate text-[11px] text-zinc-400 font-mono" title={log.outputPath}>
-                  Çıktı: {baseName(log.outputPath)}
+                  {$t("Çıktı: {name}", { name: baseName(log.outputPath) })}
                 </span>
+              {/if}
+              {#if log.note}
+                <span class="mt-0.5 text-[11px] text-zinc-400">{$t(log.note)}</span>
               {/if}
             </div>
           </div>
@@ -105,17 +110,17 @@
           <div class="flex items-center gap-3 shrink-0 ml-auto">
             <div class="flex items-center gap-1.5 text-xs text-zinc-400 font-medium">
               <Clock size={13} />
-              <span>{log.timestamp}</span>
+              <span>{$locale === "tr" ? log.timestamp : new Date(log.timeMs).toLocaleString(localeTag($locale))}</span>
             </div>
 
             {#if log.outputPath}
               <button
                 type="button"
                 class="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-semibold text-zinc-700 shadow-sm transition-all hover:bg-zinc-100 hover:text-indigo-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
-                title="Dosyayı klasörde göster"
+                title={$t("Dosyayı klasörde göster")}
                 on:click={() => handleShowInExplorer(log.outputPath!)}
               >
-                <FolderOpen size={13} /> Klasörde Göster
+                <FolderOpen size={13} /> {$t("Klasörde Göster")}
               </button>
             {/if}
           </div>
@@ -126,7 +131,7 @@
     <!-- Pagination Controls (15 per page) -->
     <div class="flex items-center justify-between border-t border-zinc-200 bg-zinc-50/60 px-4 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
       <span class="text-zinc-500 dark:text-zinc-400">
-        Toplam <strong class="text-zinc-800 dark:text-zinc-200">{totalLogs}</strong> işlem kaydı ({PAGE_SIZE}'erli)
+        {$t("Toplam")} <strong class="text-zinc-800 dark:text-zinc-200">{totalLogs}</strong> {$t("işlem kaydı ({size}'erli)", { n: totalLogs, size: PAGE_SIZE })}
       </span>
 
       <div class="flex items-center gap-1">
@@ -135,7 +140,7 @@
           class="rounded p-1 text-zinc-500 hover:bg-zinc-200 disabled:opacity-30 dark:hover:bg-zinc-800"
           disabled={currentPage <= 1}
           on:click={() => (currentPage = Math.max(1, currentPage - 1))}
-          title="Önceki Sayfa"
+          title={$t("Önceki Sayfa")}
         >
           <ChevronLeft size={16} />
         </button>
@@ -162,7 +167,7 @@
           class="rounded p-1 text-zinc-500 hover:bg-zinc-200 disabled:opacity-30 dark:hover:bg-zinc-800"
           disabled={currentPage >= totalPages}
           on:click={() => (currentPage = Math.min(totalPages, currentPage + 1))}
-          title="Sonraki Sayfa"
+          title={$t("Sonraki Sayfa")}
         >
           <ChevronRight size={16} />
         </button>

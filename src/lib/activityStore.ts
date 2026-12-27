@@ -5,17 +5,25 @@ export interface ActivityLog {
   files: string[];
   action: string;
   outputPath?: string;
+  /** Result of an operation that writes no file; Turkish, translated when shown. */
+  note?: string;
   timestamp: string;
   timeMs: number;
 }
 
 const STORAGE_KEY = "pdfkit_activity_logs";
 
+/** Up to version 1.1.0 the result of a comparison was stored as its output path. */
+function repairNote(log: ActivityLog): ActivityLog {
+  const isNote = /^\d+ fark tespit edildi$/.test(log.outputPath ?? "");
+  return isNote ? { ...log, outputPath: undefined, note: log.outputPath } : log;
+}
+
 function loadLogs(): ActivityLog[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
-    return JSON.parse(raw);
+    return (JSON.parse(raw) as ActivityLog[]).map(repairNote);
   } catch (e) {
     console.warn("Failed to load activity logs:", e);
     return [];
@@ -43,13 +51,14 @@ function formatTurkishDateTime(d: Date): string {
   return `${day}.${month}.${year} / ${hours}:${minutes}:${seconds}`;
 }
 
-export function logActivity(files: string[], action: string, outputPath?: string) {
+export function logActivity(files: string[], action: string, outputPath?: string, note?: string) {
   const now = new Date();
   const entry: ActivityLog = {
     id: Math.random().toString(36).slice(2) + Date.now().toString(36),
     files,
     action,
     outputPath,
+    note,
     timestamp: formatTurkishDateTime(now),
     timeMs: now.getTime(),
   };

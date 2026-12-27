@@ -22,6 +22,8 @@
     CornerDownLeft,
     ArrowUpDown,
     X,
+    ScanText,
+    Languages,
   } from "@lucide/svelte";
   import {
     currentView,
@@ -33,10 +35,15 @@
   } from "../stores";
   import { openDocs, activeDocId, openPdfDocument } from "../docStore";
   import { recentFiles } from "../recentFiles";
+  import { locale, msg, t, tr } from "../i18n";
+  import { en } from "../i18n/en";
+
+  /** Group headings in display order. */
+  const groupOrder = [msg("Sayfa Atlama"), msg("Hızlı Eylemler"), msg("PDF Araçları"), msg("Son Açılan Belgeler")] as const;
 
   interface PaletteEntry {
     id: string;
-    group: "Sayfa Atlama" | "Hızlı Eylemler" | "PDF Araçları" | "Son Açılan Belgeler";
+    group: (typeof groupOrder)[number];
     title: string;
     subtitle: string;
     keywords: string;
@@ -60,22 +67,10 @@
     });
   }
 
+  const plainLetters: Record<string, string> = { İ: "i", I: "i", ı: "i", Ş: "s", ş: "s", Ğ: "g", ğ: "g", Ü: "u", ü: "u", Ö: "o", ö: "o", Ç: "c", ç: "c" }; // i18n-ignore
+
   function normTr(s: string): string {
-    return s
-      .replace(/İ/g, "i")
-      .replace(/I/g, "i")
-      .replace(/ı/g, "i")
-      .replace(/Ş/g, "s")
-      .replace(/ş/g, "s")
-      .replace(/Ğ/g, "g")
-      .replace(/ğ/g, "g")
-      .replace(/Ü/g, "u")
-      .replace(/ü/g, "u")
-      .replace(/Ö/g, "o")
-      .replace(/ö/g, "o")
-      .replace(/Ç/g, "c")
-      .replace(/ç/g, "c")
-      .toLowerCase();
+    return s.replace(/[İIıŞşĞğÜüÖöÇç]/g, (letter) => plainLetters[letter]).toLowerCase(); // i18n-ignore
   }
 
   function closePalette() {
@@ -86,7 +81,7 @@
     closePalette();
     const selected = await open({
       multiple: false,
-      filters: [{ name: "PDF Belgeleri", extensions: ["pdf"] }],
+      filters: [{ name: tr("PDF Belgeleri"), extensions: ["pdf"] }],
     });
     if (typeof selected === "string" && selected) {
       const id = await openPdfDocument(selected);
@@ -115,71 +110,78 @@
   }[] = [
     {
       id: "editor",
-      title: "PDF Düzenle",
-      subtitle: "Metin, çizim, vurgu, kalıcı sansür, form doldurma ve E-İmza inceleme",
+      title: msg("PDF Düzenle"),
+      subtitle: msg("Metin, çizim, vurgu, kalıcı sansür, form doldurma ve E-İmza inceleme"),
       keywords: "editor duzenle kalem imza sansur silgi form oku",
       icon: PenLine,
     },
     {
       id: "compare",
-      title: "PDF Karşılaştır",
-      subtitle: "İki PDF arasındaki metin, biçim ve görsel farkları yan yana gör",
+      title: msg("PDF Karşılaştır"),
+      subtitle: msg("İki PDF arasındaki metin, biçim ve görsel farkları yan yana gör"),
       keywords: "karsilastir compare diff fark heatmap overlay",
       icon: GitCompare,
     },
     {
       id: "merge",
-      title: "PDF Birleştir",
-      subtitle: "Birden çok PDF dosyasını tek bir belgede topla",
+      title: msg("PDF Birleştir"),
+      subtitle: msg("Birden çok PDF dosyasını tek bir belgede topla"),
       keywords: "birlestir merge ekle topla",
       icon: FilePlus2,
     },
     {
       id: "split",
-      title: "PDF Ayır / Böl",
-      subtitle: "Sayfa aralıklarına göre belgeyi ayrı parçalara böl",
+      title: msg("PDF Ayır / Böl"),
+      subtitle: msg("Sayfa aralıklarına göre belgeyi ayrı parçalara böl"),
       keywords: "ayir bol split parcala",
       icon: Scissors,
     },
     {
       id: "organize",
-      title: "Sayfaları Organize Et",
-      subtitle: "Sayfaları döndür, sürükle-bırak ile sırala ve sil",
+      title: msg("Sayfaları Organize Et"),
+      subtitle: msg("Sayfaları döndür, sürükle-bırak ile sırala ve sil"),
       keywords: "organize sirala dondur rotate sil sayfa",
       icon: RotateCw,
     },
     {
       id: "compress",
-      title: "PDF Sıkıştır",
-      subtitle: "Dosya boyutunu kaliteyi koruyarak küçült",
+      title: msg("PDF Sıkıştır"),
+      subtitle: msg("Dosya boyutunu kaliteyi koruyarak küçült"),
       keywords: "sikistir compress boyut kucult mb",
       icon: FileArchive,
     },
     {
       id: "images",
-      title: "Dönüştür (Word, Excel, PPT, Görsel)",
-      subtitle: "PDF'i Office belgelerine veya görsellere çevir",
-      keywords: "donustur convert word docx excel xlsx ppt powerpoint txt ocr resim gorsel",
+      title: msg("Dönüştür (Word, Excel, PPT, Görsel)"),
+      subtitle: msg("PDF'i Office belgelerine veya görsellere çevir"),
+      keywords: "donustur convert word docx excel xlsx ppt powerpoint txt resim gorsel",
       icon: Image,
     },
     {
+      id: "ocr",
+      title: msg("Metin Tanıma (OCR)"),
+      subtitle: msg("Taranmış PDF'leri aranabilir yap, metni kopyala veya TXT olarak kaydet"),
+      keywords: "ocr metin tanima taranmis tarama scan aranabilir searchable yazi oku",
+      icon: ScanText,
+    },
+    {
       id: "security",
-      title: "Şifrele, E-İmza & İz Temizle",
-      subtitle: "AES-256 şifre, şifre kaldırma, PAdES imza ve gizli metadata temizleme",
+      title: msg("Şifrele, E-İmza & İz Temizle"),
+      subtitle: msg("AES-256 şifre, şifre kaldırma, PAdES imza ve gizli metadata temizleme"),
       keywords: "sifrele kilit guvenlik parola metadata sanitize iz temizle e-imza pades",
       icon: Lock,
     },
     {
       id: "annotate",
-      title: "Filigran & Sayfa Numarası",
-      subtitle: "Belgeye filigran ekle/kaldır ve sayfa numarası bas",
+      title: msg("Filigran & Sayfa Numarası"),
+      subtitle: msg("Belgeye filigran ekle/kaldır ve sayfa numarası bas"),
       keywords: "filigran watermark numara sayfa damga",
       icon: Stamp,
     },
     {
       id: "activity",
-      title: "Son Değişiklikler",
-      subtitle: "Cihazdaki yerel PDF işlem geçmişi",
+      title: msg("Son Değişiklikler"),
+      subtitle: msg("Cihazdaki yerel PDF işlem geçmişi"),
       keywords: "gecmis activity log son islemler",
       icon: History,
     },
@@ -201,12 +203,12 @@
     if (parsedPageJump !== null && activeDoc) {
       entries.push({
         id: `jump-${parsedPageJump}`,
-        group: "Sayfa Atlama",
-        title: `${parsedPageJump}. Sayfaya Atla`,
-        subtitle: `Açık belge: ${activeDoc.name} (Toplam ${activeDoc.pageCount} sayfa)`,
+        group: msg("Sayfa Atlama"),
+        title: $t("{page}. Sayfaya Atla", { page: parsedPageJump }),
+        subtitle: $t("Açık belge: {name} (Toplam {n} sayfa)", { name: activeDoc.name, n: activeDoc.pageCount }),
         keywords: `sayfa ${parsedPageJump} atla git`,
         icon: FileText,
-        badge: "Sayfa Git",
+        badge: $t("Sayfa Git"),
         run: () => jumpToDocPage(parsedPageJump!),
       });
     }
@@ -214,35 +216,48 @@
     entries.push(
       {
         id: "action-open-file",
-        group: "Hızlı Eylemler",
-        title: "Yeni PDF Dosyası Aç...",
-        subtitle: "Bilgisayardan bir PDF seçip Editör'de görüntüle",
-        keywords: "ac dosya sec yeni pdf open",
+        group: msg("Hızlı Eylemler"),
+        title: $t("Yeni PDF Dosyası Aç..."),
+        subtitle: $t("Bilgisayardan bir PDF seçip Editör'de görüntüle"),
+        keywords: "ac dosya sec yeni pdf open file new",
         icon: FolderOpen,
-        badge: "Eylem",
+        badge: $t("Eylem"),
         run: openNewPdfFromPalette,
       },
       {
         id: "action-toggle-theme",
-        group: "Hızlı Eylemler",
-        title: $theme === "dark" ? "Açık Mod'a Geç" : "Koyu Mod'a Geç",
-        subtitle: "Uygulama görünüm temasını değiştir",
-        keywords: "tema koyu acik dark light mod",
+        group: msg("Hızlı Eylemler"),
+        title: $theme === "dark" ? $t("Açık Mod'a Geç") : $t("Koyu Mod'a Geç"),
+        subtitle: $t("Uygulama görünüm temasını değiştir"),
+        keywords: "tema koyu acik dark light mod theme mode",
         icon: $theme === "dark" ? Sun : Moon,
-        badge: "Tema",
+        badge: $t("Tema"),
         run: () => {
           theme.toggle();
           closePalette();
         },
       },
       {
+        id: "action-toggle-language",
+        group: msg("Hızlı Eylemler"),
+        title: $t("Dil: Türkçe / English"),
+        subtitle: $locale === "tr" ? $t("Uygulama dilini İngilizce yap") : $t("Uygulama dilini Türkçe yap"),
+        keywords: "dil turkce ingilizce language turkish english lang",
+        icon: Languages,
+        badge: $t("Dil"),
+        run: () => {
+          locale.set($locale === "tr" ? "en" : "tr");
+          closePalette();
+        },
+      },
+      {
         id: "action-dashboard",
-        group: "Hızlı Eylemler",
-        title: "Ana Ekrana Dön",
-        subtitle: "Tüm araçların ve son dosyaların bulunduğu başlangıç ekranı",
-        keywords: "ana ekran dashboard baslangic ev",
+        group: msg("Hızlı Eylemler"),
+        title: $t("Ana Ekrana Dön"),
+        subtitle: $t("Tüm araçların ve son dosyaların bulunduğu başlangıç ekranı"),
+        keywords: "ana ekran dashboard baslangic ev home start",
         icon: LayoutGrid,
-        badge: "Görünüm",
+        badge: $t("Görünüm"),
         run: () => {
           currentView.set("dashboard");
           closePalette();
@@ -253,27 +268,28 @@
     if (activeDoc) {
       entries.push({
         id: "action-doc-search",
-        group: "Hızlı Eylemler",
-        title: "Belge İçinde Metin / Kelime Ara",
-        subtitle: `"${activeDoc.name}" içinde kelime bulmak için belge aramasını açar`,
-        keywords: "bul ara kelime metin search find ctrl+f",
+        group: msg("Hızlı Eylemler"),
+        title: $t("Belge İçinde Metin / Kelime Ara"),
+        subtitle: $t('"{name}" içinde kelime bulmak için belge aramasını açar', { name: activeDoc.name }),
+        keywords: "bul ara kelime metin belge search find word text document ctrl+f",
         icon: Search,
         badge: "Ctrl+F",
         run: openDocumentSearch,
       });
     }
 
-    for (const t of toolItems) {
+    for (const tool of toolItems) {
       entries.push({
-        id: `tool-${t.id}`,
-        group: "PDF Araçları",
-        title: t.title,
-        subtitle: t.subtitle,
-        keywords: `${t.title} ${t.subtitle} ${t.keywords}`,
-        icon: t.icon,
-        badge: $currentView === t.id ? "Açık" : undefined,
+        id: `tool-${tool.id}`,
+        group: msg("PDF Araçları"),
+        title: $t(tool.title),
+        subtitle: $t(tool.subtitle),
+        // Turkish and English texts, so both find the tool in either language.
+        keywords: `${tool.title} ${tool.subtitle} ${en[tool.title]} ${en[tool.subtitle]} ${tool.keywords}`,
+        icon: tool.icon,
+        badge: $currentView === tool.id ? $t("Açık") : undefined,
         run: () => {
-          currentView.set(t.id);
+          currentView.set(tool.id);
           closePalette();
         },
       });
@@ -282,12 +298,12 @@
     for (const rf of $recentFiles.slice(0, 5)) {
       entries.push({
         id: `recent-${rf.path}`,
-        group: "Son Açılan Belgeler",
+        group: msg("Son Açılan Belgeler"),
         title: rf.name,
-        subtitle: rf.pageCount ? `${rf.pageCount} sayfa · Son açılan belge` : rf.path,
-        keywords: `${rf.name} son dosya ac`,
+        subtitle: rf.pageCount ? $t("{n} sayfa · Son açılan belge", { n: rf.pageCount }) : rf.path,
+        keywords: `${rf.name} son dosya ac recent file open`,
         icon: FileText,
-        badge: "Aç",
+        badge: $t("Aç"),
         run: async () => {
           closePalette();
           const id = await openPdfDocument(rf.path);
@@ -318,15 +334,9 @@
   }
 
   $: groupedEntries = (() => {
-    const order: PaletteEntry["group"][] = [
-      "Sayfa Atlama",
-      "Hızlı Eylemler",
-      "PDF Araçları",
-      "Son Açılan Belgeler",
-    ];
     const groups: { group: PaletteEntry["group"]; items: { item: PaletteEntry; flatIdx: number }[] }[] = [];
     let flatIdx = 0;
-    for (const g of order) {
+    for (const g of groupOrder) {
       const matched = filteredEntries.filter((e) => e.group === g);
       if (matched.length > 0) {
         groups.push({
@@ -401,10 +411,10 @@
           </div>
           <div class="min-w-0">
             <p class="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-              Hızlı İşlem & Araç Başlatıcı
+              {$t("Hızlı İşlem & Araç Başlatıcı")}
             </p>
             <p class="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-              Araçlar arasında gezinin, tema değiştirin veya sayfaya atlayın
+              {$t("Araçlar arasında gezinin, tema değiştirin veya sayfaya atlayın")}
             </p>
           </div>
         </div>
@@ -413,7 +423,7 @@
           type="button"
           class="rounded-lg p-1 text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
           on:click={closePalette}
-          title="Kapat (Esc)"
+          title={$t("Kapat (Esc)")}
         >
           <X size={15} />
         </button>
@@ -428,8 +438,8 @@
           bind:value={query}
           on:input={() => (selectedIndex = 0)}
           placeholder={activeDoc
-            ? `Ne yapmak istiyorsunuz? Örn: "filigran", "şifrele", veya sayfa numarası (1-${activeDoc.pageCount})`
-            : 'Ne yapmak istiyorsunuz? Örn: "birleştir", "filigran", "word", "tema"...'}
+            ? $t('Ne yapmak istiyorsunuz? Örn: "filigran", "şifrele", veya sayfa numarası (1-{count})', { count: activeDoc.pageCount })
+            : $t('Ne yapmak istiyorsunuz? Örn: "birleştir", "filigran", "word", "tema"...')}
           class="w-full bg-transparent px-3 text-sm text-zinc-900 placeholder-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder-zinc-500"
         />
         {#if query}
@@ -442,7 +452,7 @@
               searchInputEl?.focus();
             }}
           >
-            Temizle
+            {$t("Temizle")}
           </button>
         {/if}
       </div>
@@ -452,7 +462,7 @@
         {#if filteredEntries.length === 0}
           <div class="py-10 text-center text-xs text-zinc-400">
             <p class="font-medium text-zinc-500 dark:text-zinc-300">
-              "{query}" için eşleşen araç veya eylem bulunamadı.
+              {$t('"{query}" için eşleşen araç veya eylem bulunamadı.', { query })}
             </p>
             {#if activeDoc}
               <button
@@ -460,7 +470,7 @@
                 class="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-indigo-50 px-3 py-1.5 font-semibold text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300"
                 on:click={openDocumentSearch}
               >
-                <Search size={13} /> Belge içinde "{query}" metnini mi aramak istediniz? (Ctrl+F)
+                <Search size={13} /> {$t('Belge içinde "{query}" metnini mi aramak istediniz? (Ctrl+F)', { query })}
               </button>
             {/if}
           </div>
@@ -468,7 +478,7 @@
           {#each groupedEntries as grp}
             <div>
               <p class="mb-1 px-2.5 text-[10px] font-bold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
-                {grp.group}
+                {$t(grp.group)}
               </p>
               <div class="space-y-0.5">
                 {#each grp.items as { item, flatIdx } (item.id)}
@@ -524,10 +534,10 @@
       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 bg-zinc-50/80 px-4 py-2 text-[11px] text-zinc-500 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400">
         <div class="flex items-center gap-3">
           <span class="inline-flex items-center gap-1">
-            <ArrowUpDown size={11} /> Gezin
+            <ArrowUpDown size={11} /> {$t("Gezin")}
           </span>
           <span class="inline-flex items-center gap-1">
-            <CornerDownLeft size={11} /> Seç / Aç
+            <CornerDownLeft size={11} /> {$t("Seç / Aç")}
           </span>
         </div>
 
@@ -537,10 +547,10 @@
             class="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
             on:click={openDocumentSearch}
           >
-            <Search size={11} /> Belge içinde kelime ara: <kbd class="rounded border border-zinc-300 px-1 py-0.5 text-[10px] dark:border-zinc-700">Ctrl+F</kbd>
+            <Search size={11} /> {$t("Belge içinde kelime ara:")} <kbd class="rounded border border-zinc-300 px-1 py-0.5 text-[10px] dark:border-zinc-700">Ctrl+F</kbd>
           </button>
         {:else}
-          <span>Belge içi kelime arama için Editör'de <kbd class="rounded border border-zinc-300 px-1 py-0.5 text-[10px] dark:border-zinc-700">Ctrl+F</kbd></span>
+          <span>{$t("Belge içi kelime arama için Editör'de")} <kbd class="rounded border border-zinc-300 px-1 py-0.5 text-[10px] dark:border-zinc-700">Ctrl+F</kbd></span>
         {/if}
       </div>
     </div>

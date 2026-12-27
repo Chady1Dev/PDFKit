@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { RotateCw, Trash2, Maximize2, Check, ChevronLeft, ChevronRight } from "@lucide/svelte";
+  import { t } from "../i18n";
 
   export let page: number;
   export let rotation = 0;
@@ -26,15 +27,26 @@
 
   let canvas: HTMLCanvasElement;
   let loading = true;
+  let rendered = { width: 1, height: 1 };
+
+  // Space inside the card, without its border, padding and caption.
+  $: box = { width: width - 12, height: height - 36 };
+  $: fit = Math.min(1, box.width / rendered.width, box.height / rendered.height);
+  $: turned = rotation % 180 !== 0;
+  // A page turned on its side has to fit the other way round.
+  $: turnScale = turned
+    ? Math.min(1, box.width / (rendered.height * fit), box.height / (rendered.width * fit))
+    : 1;
 
   onMount(async () => {
     try {
       const scale = Math.max(0.4, Math.min(1.2, (width / 200) * 0.55));
-      const rendered = await renderPage(page, scale);
+      const source = await renderPage(page, scale);
       const ctx = canvas.getContext("2d")!;
-      canvas.width = rendered.width;
-      canvas.height = rendered.height;
-      ctx.drawImage(rendered, 0, 0);
+      canvas.width = source.width;
+      canvas.height = source.height;
+      ctx.drawImage(source, 0, 0);
+      rendered = { width: source.width, height: source.height };
     } finally {
       loading = false;
     }
@@ -63,7 +75,7 @@
     <canvas
       bind:this={canvas}
       class="max-h-full max-w-full rounded shadow-sm transition-transform duration-200 {loading ? 'hidden' : ''}"
-      style="transform: rotate({rotation}deg);"
+      style="transform: rotate({rotation}deg) scale({turnScale});"
     ></canvas>
 
     <!-- Top Action Overlay: Select Checkbox & Action Icons (Büyüt, Döndür, Sil) -->
@@ -75,7 +87,7 @@
             {selected
               ? 'border-indigo-600 bg-indigo-600 text-white scale-105 shadow-indigo-500/40 z-20 font-bold'
               : 'border-zinc-400 bg-white/95 text-transparent hover:border-indigo-500 hover:scale-105 dark:border-zinc-500 dark:bg-zinc-800/95'}"
-          title={selected ? (selectionOrder !== undefined ? `Seçim Sırası: #${selectionOrder} (Kaldırmak için tıkla)` : "Seçimi Kaldır") : "Sayfayı Seç"}
+          title={selected ? (selectionOrder !== undefined ? $t("Seçim Sırası: #{order} (Kaldırmak için tıkla)", { order: selectionOrder }) : $t("Seçimi Kaldır")) : $t("Sayfayı Seç")}
           on:click|stopPropagation={onToggleSelect}
         >
           {#if selected}
@@ -96,7 +108,7 @@
         {#if rotatable}
           <button
             class="rounded bg-zinc-900/70 p-1 text-white hover:bg-indigo-600 shadow-sm transition-colors"
-            title="90° döndür"
+            title={$t("90° döndür")}
             on:click|stopPropagation={onRotate}
           >
             <RotateCw size={12} />
@@ -105,7 +117,7 @@
         {#if removable}
           <button
             class="rounded bg-zinc-900/70 p-1 text-white hover:bg-red-600 shadow-sm transition-colors"
-            title="Sil"
+            title={$t("Sil")}
             on:click|stopPropagation={onRemove}
           >
             <Trash2 size={12} />
@@ -113,7 +125,7 @@
         {/if}
         <button
           class="rounded bg-zinc-900/70 p-1 text-white hover:bg-indigo-600 shadow-sm transition-colors"
-          title="Büyük Önizleme"
+          title={$t("Büyük Önizleme")}
           on:click|stopPropagation={onPreview}
         >
           <Maximize2 size={12} />
@@ -127,7 +139,7 @@
       <button
         type="button"
         class="flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:bg-zinc-200 hover:text-zinc-800 disabled:opacity-20 disabled:hover:bg-transparent dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-        title="Sola Taşı"
+        title={$t("Sola Taşı")}
         disabled={!canMoveLeft}
         on:click|stopPropagation={onMoveLeft}
       >
@@ -135,13 +147,13 @@
       </button>
     {/if}
     <span class="truncate text-[11px] font-medium {selected ? 'text-indigo-600 dark:text-indigo-400 font-semibold' : 'text-zinc-500 dark:text-zinc-400'} {reorderable ? '' : 'mx-auto'}">
-      {label || `Sayfa ${page}`}
+      {label || $t("Sayfa {page}", { page })}
     </span>
     {#if reorderable}
       <button
         type="button"
         class="flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:bg-zinc-200 hover:text-zinc-800 disabled:opacity-20 disabled:hover:bg-transparent dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-        title="Sağa Taşı"
+        title={$t("Sağa Taşı")}
         disabled={!canMoveRight}
         on:click|stopPropagation={onMoveRight}
       >

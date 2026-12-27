@@ -23,6 +23,7 @@
   } from "../api";
   import { pushToast, pendingFiles } from "../stores";
   import { logActivity } from "../activityStore";
+  import { errorText, msg, t, tr } from "../i18n";
   import {
     ChevronLeft,
     ChevronRight,
@@ -63,12 +64,17 @@
   let selection = new Set<number>();
   let previewIndex: number | null = null;
   let imageFormat: "png" | "jpg" = "png";
-  let imageScale = 3; // Default 216 DPI
+  let imageDpi = 216;
+  /** Longest canvas side Chromium supports; its area limit is a square of this size. */
+  const MAX_CANVAS_SIDE = 16384;
+  let opening = false;
 
   async function loadPdf(paths: string[]) {
-    if (!paths || paths.length === 0) return;
-    await unloadPdf();
+    // The dropzone and the app-wide drop handler both report the same drop.
+    if (!paths || paths.length === 0 || opening || busy) return;
+    opening = true;
     try {
+      await unloadPdf();
       pdfDoc = await openPdf(paths[0]);
       items = Array.from({ length: pdfDoc.pageCount }, (_, i) => ({
         key: `img-p${i + 1}`,
@@ -77,7 +83,9 @@
       }));
       selection = new Set(items.map((_, i) => i)); // Default all selected
     } catch (e) {
-      pushToast(`PDF açılamadı: ${e}`, "error");
+      pushToast(tr("PDF açılamadı: {error}", { error: errorText(e) }), "error");
+    } finally {
+      opening = false;
     }
   }
 
@@ -103,7 +111,7 @@
     if (!busy) return;
     try {
       await cancelConversion();
-      pushToast("Dönüştürme işlemi durduruldu ve iptal edildi", "info");
+      pushToast(tr("Dönüştürme işlemi durduruldu ve iptal edildi"), "info");
     } catch (err) {
       console.error("Cancel conversion error:", err);
     } finally {
@@ -117,11 +125,19 @@
     }
   }
 
+  // Stored in Turkish and translated when the activity list is shown.
+  const CONVERSION_ACTIONS = {
+    docx: msg("Microsoft Word Dönüşümü Yapıldı"),
+    xlsx: msg("Microsoft Excel Dönüşümü Yapıldı"),
+    pptx: msg("Microsoft PowerPoint Dönüşümü Yapıldı"),
+    txt: msg("Metin Belgesi Dönüşümü Yapıldı"),
+  };
+
   async function exportDocumentFormat() {
     if (!pdfDoc) return;
     busy = true;
     progress = 0;
-    progressText = "Başlatılıyor...";
+    progressText = tr("Başlatılıyor...");
 
     const stem = baseName(pdfDoc.path).replace(/\.pdf$/i, "");
     const formatName =
@@ -131,7 +147,8 @@
         ? "Microsoft Excel"
         : exportFormat === "pptx"
         ? "Microsoft PowerPoint"
-        : "Metin Belgesi";
+        : tr("Metin Belgesi");
+    const activityAction = CONVERSION_ACTIONS[exportFormat];
 
     try {
       const outPath = await save({
@@ -150,9 +167,9 @@
         const p = event.payload;
         progress = p.percent;
         if (p.current > 0 && p.total > 0) {
-          progressText = `Sayfa ${p.current} / ${p.total} (%${p.percent})`;
+          progressText = tr("Sayfa {current} / {total} (%{percent})", { current: p.current, total: p.total, percent: p.percent });
         } else {
-          progressText = `Dönüştürme başlatılıyor...`;
+          progressText = tr("Dönüştürme başlatılıyor...");
         }
       });
 
@@ -168,7 +185,7 @@
             pagesText.push({ page: p, text: "" });
           }
           progress = Math.round((p / pdfDoc.pageCount) * 100);
-          progressText = `Sayfa ${p} / ${pdfDoc.pageCount} taranıyor...`;
+          progressText = tr("Sayfa {current} / {total} taranıyor...", { current: p, total: pdfDoc.pageCount });
         }
       }
 
@@ -176,14 +193,14 @@
 
       await exportOfficeDocument(outPath, exportFormat, stem, pagesText, exportLanguage, pdfDoc.path);
 
-      logActivity([baseName(pdfDoc.path)], `${formatName} Dönüşümü Yapıldı`, outPath);
-      pushToast(`Başarıyla dönüştürüldü: ${baseName(outPath)}`, "success", {
-        label: "Klasöre Git",
+      logActivity([baseName(pdfDoc.path)], activityAction, outPath);
+      pushToast(tr("Başarıyla dönüştürüldü: {name}", { name: baseName(outPath) }), "success", {
+        label: tr("Klasöre Git"),
         path: outPath,
       });
     } catch (e) {
       if (busy) {
-        pushToast(`Dönüştürme hatası: ${e}`, "error");
+        pushToast(tr("Dönüştürme hatası: {error}", { error: errorText(e) }), "error");
       }
     } finally {
       busy = false;
@@ -196,10 +213,25 @@
     }
   }
 
+  /** Turns a page the way it was turned in the thumbnail grid; frees `source`. */
+  function rotateCanvas(source: HTMLCanvasElement, degrees: number): HTMLCanvasElement {
+    if (degrees === 0) return source;
+    const sideways = degrees % 180 !== 0;
+    const canvas = document.createElement("canvas");
+    canvas.width = sideways ? source.height : source.width;
+    canvas.height = sideways ? source.width : source.height;
+    const ctx = canvas.getContext("2d")!;
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate((degrees * Math.PI) / 180);
+    ctx.drawImage(source, -source.width / 2, -source.height / 2);
+    source.width = source.height = 0;
+    return canvas;
+  }
+
   async function exportImages() {
     if (!pdfDoc) return;
     if (selection.size === 0) {
-      pushToast("Dışa aktarmak için en az bir sayfa seçmelisiniz", "warning");
+      pushToast(tr("Dışa aktarmak için en az bir sayfa seçmelisiniz"), "warning");
       return;
     }
     const selected = await open({ directory: true, multiple: false });
@@ -208,19 +240,29 @@
 
     busy = true;
     progress = 0;
-    progressText = "Görseller hazırlanıyor...";
+    progressText = tr("Görseller hazırlanıyor...");
     const stem = baseName(pdfDoc.path).replace(/\.pdf$/i, "");
     const targetIndices = Array.from(selection).sort((a, b) => a - b);
+    const reducedDpis: number[] = [];
 
     try {
       for (let idx = 0; idx < targetIndices.length; idx++) {
         if (!busy) break;
-        const p = items[targetIndices[idx]].page;
-        progressText = `Sayfa ${p} / ${pdfDoc.pageCount} (${idx + 1}/${targetIndices.length}) aktarılıyor`;
-        const canvas = await pdfDoc.renderPage(p, imageScale);
+        const { page: p, rotation } = items[targetIndices[idx]];
+        progressText = tr("Sayfa {current} / {total} ({done}/{count}) aktarılıyor", {
+          current: p,
+          total: pdfDoc.pageCount,
+          done: idx + 1,
+          count: targetIndices.length,
+        });
+        const { width, height } = await pdfDoc.getPageDimensions(p);
+        const dpi = Math.min(imageDpi, Math.floor(((MAX_CANVAS_SIDE - 1) * 72) / Math.max(width, height)));
+        if (dpi < imageDpi) reducedDpis.push(dpi);
+        const canvas = rotateCanvas(await pdfDoc.renderPage(p, dpi / 72), rotation);
         const mime = imageFormat === "jpg" ? "image/jpeg" : "image/png";
         const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mime, 0.92));
-        if (!blob) throw new Error("Görsel oluşturulamadı");
+        canvas.width = canvas.height = 0; // frees the pixels before the next page needs as many
+        if (!blob) throw new Error(tr("Görsel oluşturulamadı"));
         const bytes = new Uint8Array(await blob.arrayBuffer());
         await writeBinaryFile(`${dir}/${stem}_s${p}.${imageFormat}`, bytes);
         progress = Math.round(((idx + 1) / targetIndices.length) * 100);
@@ -228,18 +270,24 @@
 
       if (!busy) return;
 
-      logActivity([baseName(pdfDoc.path)], "Görsel Dönüşüm Yapıldı", dir);
+      logActivity([baseName(pdfDoc.path)], msg("Görsel Dönüşüm Yapıldı"), dir);
+      const saved = { n: targetIndices.length, format: imageFormat.toUpperCase(), dpi: imageDpi };
       pushToast(
-        `${targetIndices.length} sayfa ${imageFormat.toUpperCase()} (${imageScale * 72} DPI) olarak kaydedildi`,
+        reducedDpis.length === 0
+          ? tr("{n} sayfa {format} ({dpi} DPI) olarak kaydedildi", saved)
+          : tr(
+              "{n} sayfa {format} olarak kaydedildi. {count} sayfa {dpi} DPI için çok büyük olduğundan daha düşük çözünürlükte kaydedildi (en düşük {lowest} DPI).",
+              { ...saved, count: reducedDpis.length, lowest: Math.min(...reducedDpis) },
+            ),
         "success",
         {
-          label: "Klasöre Git",
+          label: tr("Klasöre Git"),
           path: dir,
         },
       );
     } catch (e) {
       if (busy) {
-        pushToast(`Hata: ${e}`, "error");
+        pushToast(tr("Hata: {error}", { error: errorText(e) }), "error");
       }
     } finally {
       busy = false;
@@ -254,9 +302,10 @@
   let dragOverImgIndex: number | null = null;
   let imageModalIndex: number | null = null;
 
-  const ALLOWED_IMAGE_EXTS = ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif"];
-  const ALLOWED_DOC_EXTS = ["txt", "csv", "svg"];
+  const ALLOWED_IMAGE_EXTS = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif"];
+  const ALLOWED_DOC_EXTS = ["txt", "csv"];
   const ALL_ALLOWED_EXTS = [...ALLOWED_IMAGE_EXTS, ...ALLOWED_DOC_EXTS];
+  const extension = (path: string) => path.split(".").pop()?.toLowerCase() ?? "";
 
   function validateAndAddFiles(newPaths: string[]) {
     if (!newPaths || newPaths.length === 0) return;
@@ -265,8 +314,7 @@
     const validPaths: string[] = [];
 
     for (const p of newPaths) {
-      const ext = p.split(".").pop()?.toLowerCase() ?? "";
-      if (!ALL_ALLOWED_EXTS.includes(ext)) {
+      if (!ALL_ALLOWED_EXTS.includes(extension(p))) {
         invalidFiles.push(baseName(p));
       } else {
         validPaths.push(p);
@@ -275,7 +323,9 @@
 
     if (invalidFiles.length > 0) {
       pushToast(
-        `Desteklenmeyen dosya türü tespit edildi (${invalidFiles.slice(0, 3).join(", ")}${invalidFiles.length > 3 ? "..." : ""}). Yalnızca görsel ve metin formatları kabul edilir.`,
+        tr("Desteklenmeyen dosya türü tespit edildi ({files}). Yalnızca görsel ve metin formatları kabul edilir.", {
+          files: invalidFiles.slice(0, 3).join(", ") + (invalidFiles.length > 3 ? "..." : ""),
+        }),
         "warning",
       );
     }
@@ -283,17 +333,17 @@
     if (validPaths.length === 0) return;
 
     // Check category incompatibility (don't mix image files with txt/csv documents)
-    const currentTypes = images.map((p) => p.split(".").pop()?.toLowerCase() ?? "");
+    const currentTypes = images.map(extension);
     const hasCurrentImages = currentTypes.some((t) => ALLOWED_IMAGE_EXTS.includes(t));
     const hasCurrentDocs = currentTypes.some((t) => ALLOWED_DOC_EXTS.includes(t));
 
-    const newTypes = validPaths.map((p) => p.split(".").pop()?.toLowerCase() ?? "");
+    const newTypes = validPaths.map(extension);
     const hasNewImages = newTypes.some((t) => ALLOWED_IMAGE_EXTS.includes(t));
     const hasNewDocs = newTypes.some((t) => ALLOWED_DOC_EXTS.includes(t));
 
     if ((hasCurrentImages && hasNewDocs) || (hasCurrentDocs && hasNewImages) || (hasNewImages && hasNewDocs)) {
       pushToast(
-        "Farklı kategorideki dosyalar (görseller ile metin/tablo belgeleri) aynı anda karıştırılamaz. Lütfen tek bir kategori seçin.",
+        tr("Farklı kategorideki dosyalar (görseller ile metin/tablo belgeleri) aynı anda karıştırılamaz. Lütfen tek bir kategori seçin."),
         "warning",
       );
       return;
@@ -308,10 +358,13 @@
     const [moved] = next.splice(from, 1);
     next.splice(to, 0, moved);
     images = next;
+    // Only used for neighbours, which trade places.
+    selectedImageIndices = selectedImageIndices.map((i) => (i === from ? to : i === to ? from : i));
   }
 
   function removeImage(index: number) {
     images = images.filter((_, i) => i !== index);
+    selectedImageIndices = selectedImageIndices.filter((i) => i !== index).map((i) => (i > index ? i - 1 : i));
   }
 
   function clearAllImages() {
@@ -383,6 +436,9 @@
     let insertPos = remaining.indexOf(targetItem);
     if (insertPos === -1) {
       insertPos = Math.min(targetIndex, remaining.length);
+    } else if (targetIndex > Math.min(...draggedIndices)) {
+      // Moved forwards: take the place of the target, which moves up.
+      insertPos += 1;
     }
 
     const next = [
@@ -501,30 +557,34 @@
   async function convertToPdf() {
     if (images.length === 0) return;
     const output = await save({
-      filters: [{ name: "PDF Belgesi", extensions: ["pdf"] }],
-      defaultPath: "birlestirilmis_belge.pdf",
+      filters: [{ name: tr("PDF Belgesi"), extensions: ["pdf"] }],
+      defaultPath: tr("birlestirilmis_belge.pdf"),
     });
     if (!output) return;
 
     busy = true;
     progress = 0;
-    progressText = "PDF oluşturuluyor...";
+    progressText = tr("PDF oluşturuluyor...");
 
     try {
       const result = await imagesToPdf(images, output);
-      logActivity(images.map((img) => baseName(img)), "PDF Oluşturuldu", output);
+      logActivity(images.map((img) => baseName(img)), msg("PDF Oluşturuldu"), output);
       pushToast(
-        `Kaydedildi: ${baseName(result.outputs[0])} — ${result.total_pages} sayfa, ${fmtSize(result.total_size_bytes)}`,
+        tr("Kaydedildi: {name} — {n} sayfa, {size}", {
+          name: baseName(result.outputs[0]),
+          n: result.total_pages,
+          size: fmtSize(result.total_size_bytes),
+        }),
         "success",
         {
-          label: "Klasöre Git",
+          label: tr("Klasöre Git"),
           path: output,
         },
       );
-      images = [];
+      clearAllImages();
     } catch (e) {
       if (busy) {
-        pushToast(`Hata: ${e}`, "error");
+        pushToast(tr("Hata: {error}", { error: errorText(e) }), "error");
       }
     } finally {
       busy = false;
@@ -549,8 +609,8 @@
 />
 
 <ToolHeader
-  title="PDF Dönüştürücü"
-  description="PDF belgelerinizi düzenlenebilir Office belgelerine veya görsellere dönüştürün; ya da dosyalarınızdan tek bir PDF oluşturun"
+  title={$t("PDF Dönüştürücü")}
+  description={$t("PDF belgelerinizi düzenlenebilir Office belgelerine veya görsellere dönüştürün; ya da dosyalarınızdan tek bir PDF oluşturun")}
 >
   <div class="flex rounded-xl bg-zinc-200/80 p-1 dark:bg-zinc-800/80 border border-zinc-300/60 dark:border-zinc-700/60 shadow-inner">
     <button
@@ -561,7 +621,7 @@
       on:click={() => (activeTab = "from_pdf")}
     >
       <FileText size={15} />
-      <span>PDF'ten Dönüştür</span>
+      <span>{$t("PDF'ten Dönüştür")}</span>
     </button>
     <button
       type="button"
@@ -571,7 +631,7 @@
       on:click={() => (activeTab = "to_pdf")}
     >
       <Layers size={15} />
-      <span>PDF'ye Dönüştür</span>
+      <span>{$t("PDF'ye Dönüştür")}</span>
     </button>
   </div>
 </ToolHeader>
@@ -585,7 +645,7 @@
     <div class="flex items-center gap-2.5">
       <Sparkles size={17} class="shrink-0 text-indigo-600 dark:text-indigo-400" />
       <span>
-        <strong>Dönüştürülebilir Formatlar:</strong> PDF belgenizi tam sayfa düzeni korumalı Word, PowerPoint sunumu, Excel tablosu, metin veya yüksek çözünürlüklü görsellere aktarın.
+        <strong>{$t("Dönüştürülebilir Formatlar:")}</strong> {$t("PDF belgenizi tam sayfa düzeni korumalı Word, PowerPoint sunumu, Excel tablosu, metin veya yüksek çözünürlüklü görsellere aktarın.")}
       </span>
     </div>
     <div class="flex flex-wrap items-center gap-1.5 font-bold pl-7">
@@ -600,7 +660,7 @@
   {#if !pdfDoc}
     <FileDropzone
       extensions={["pdf"]}
-      label="Dönüştürmek istediğiniz PDF belgesini buraya sürükleyin veya seçin"
+      label={$t("Dönüştürmek istediğiniz PDF belgesini buraya sürükleyin veya seçin")}
       onFiles={loadPdf}
     />
   {:else}
@@ -615,7 +675,7 @@
             {baseName(pdfDoc.path)}
           </h3>
           <p class="text-xs text-zinc-500 dark:text-zinc-400">
-            {pdfDoc.pageCount} sayfa yüklendi &bull; Yerel ve Güvenli İşlem
+            {$t("{n} sayfa yüklendi", { n: pdfDoc.pageCount })} &bull; {$t("Yerel ve Güvenli İşlem")}
           </p>
         </div>
       </div>
@@ -630,7 +690,7 @@
               : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'}"
             on:click={() => (fromPdfTarget = "office")}
           >
-            Office & Metin
+            {$t("Office & Metin")}
           </button>
           <button
             type="button"
@@ -639,7 +699,7 @@
               : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'}"
             on:click={() => (fromPdfTarget = "images")}
           >
-            Sayfa Görselleri (PNG/JPG)
+            {$t("Sayfa Görselleri (PNG/JPG)")}
           </button>
         </div>
 
@@ -649,7 +709,7 @@
           on:click={unloadPdf}
           disabled={busy}
         >
-          PDF'i Değiştir
+          {$t("PDF'i Değiştir")}
         </button>
       </div>
     </div>
@@ -661,7 +721,7 @@
         <div class="mb-4 flex items-center justify-between">
           <div class="flex items-center gap-2.5 text-sm font-bold text-zinc-900 dark:text-zinc-100">
             <RotateCw size={18} class="animate-spin text-indigo-600 dark:text-indigo-400" />
-            <span>{progressText || "Dönüştürülüyor..."}</span>
+            <span>{progressText || $t("Dönüştürülüyor...")}</span>
           </div>
           <span class="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white shadow-xs">
             {Math.round(progress)}%
@@ -676,22 +736,22 @@
         </div>
 
         <div class="mt-5 flex items-center justify-between border-t border-zinc-100 pt-4 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
-          <span>İşlem büyük belgelerde daha uzun sürebilir.</span>
+          <span>{$t("İşlem büyük belgelerde daha uzun sürebilir.")}</span>
           <button
             type="button"
             class="rounded-xl bg-rose-600 hover:bg-rose-700 active:scale-95 px-4 py-2 font-bold text-white shadow transition-all"
             on:click={handleCancelConversion}
           >
-            Vazgeç / İptal Et
+            {$t("Vazgeç / İptal Et")}
           </button>
         </div>
       </div>
     {:else if fromPdfTarget === "office"}
       <!-- SECTION A: OFFICE & METİN FORMATLARI -->
-      <PythonGatekeeper requiredFormat={exportFormat} on:bypass={() => (fromPdfTarget = "images")}>
+      <PythonGatekeeper requiredFormat={exportFormat} on:bypass={() => (exportFormat = "xlsx")}>
         <div class="mx-auto max-w-2xl rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
           <h4 class="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-          Hedef Çıktı Formatı Seçin
+          {$t("Hedef Çıktı Formatı Seçin")}
         </h4>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-5">
@@ -709,15 +769,15 @@
                 </div>
                 <div>
                   <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Microsoft Word</h5>
-                  <p class="text-[11px] text-zinc-500 dark:text-zinc-400">.docx formatı</p>
+                  <p class="text-[11px] text-zinc-500 dark:text-zinc-400">{$t(".docx formatı")}</p>
                 </div>
               </div>
               <input type="radio" bind:group={exportFormat} value="docx" class="accent-blue-600 h-4 w-4 mt-1" />
             </div>
             <div class="mt-3 flex items-center justify-between text-[11px]">
-              <span class="text-zinc-500 dark:text-zinc-400">Gelişmiş Düzen Analizi</span>
+              <span class="text-zinc-500 dark:text-zinc-400">{$t("Gelişmiş Düzen Analizi")}</span>
               <span class="rounded bg-blue-100 px-2 py-0.5 font-bold text-blue-700 dark:bg-blue-900/60 dark:text-blue-300">
-                %99 Uyumlu
+                {$t("%99 Uyumlu")}
               </span>
             </div>
           </label>
@@ -736,13 +796,13 @@
                 </div>
                 <div>
                   <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Microsoft PowerPoint</h5>
-                  <p class="text-[11px] text-zinc-500 dark:text-zinc-400">.pptx sunum slaytları</p>
+                  <p class="text-[11px] text-zinc-500 dark:text-zinc-400">{$t(".pptx sunum slaytları")}</p>
                 </div>
               </div>
               <input type="radio" bind:group={exportFormat} value="pptx" class="accent-orange-600 h-4 w-4 mt-1" />
             </div>
             <div class="mt-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-              16:9 Sunum Slaytları
+              {$t("16:9 Sunum Slaytları")}
             </div>
           </label>
 
@@ -760,13 +820,13 @@
                 </div>
                 <div>
                   <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Microsoft Excel</h5>
-                  <p class="text-[11px] text-zinc-500 dark:text-zinc-400">.xlsx hesap tablosu</p>
+                  <p class="text-[11px] text-zinc-500 dark:text-zinc-400">{$t(".xlsx hesap tablosu")}</p>
                 </div>
               </div>
               <input type="radio" bind:group={exportFormat} value="xlsx" class="accent-emerald-600 h-4 w-4 mt-1" />
             </div>
             <div class="mt-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-              Tablo & Veri Ayrıştırma
+              {$t("Tablo & Veri Ayrıştırma")}
             </div>
           </label>
 
@@ -783,14 +843,14 @@
                   <AlignLeft size={20} />
                 </div>
                 <div>
-                  <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Düz Metin</h5>
-                  <p class="text-[11px] text-zinc-500 dark:text-zinc-400">.txt metin dosyası</p>
+                  <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">{$t("Düz Metin")}</h5>
+                  <p class="text-[11px] text-zinc-500 dark:text-zinc-400">{$t(".txt metin dosyası")}</p>
                 </div>
               </div>
               <input type="radio" bind:group={exportFormat} value="txt" class="accent-indigo-600 h-4 w-4 mt-1" />
             </div>
             <div class="mt-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-              Evrensel Metin Standartı
+              {$t("Evrensel Metin Standartı")}
             </div>
           </label>
         </div>
@@ -799,27 +859,28 @@
         <div class="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-zinc-100 dark:border-zinc-800">
           <div class="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
             <Info size={15} />
-            <span>Tanınan Belge Dili (Karakter Boşluk Düzeltmesi):</span>
+            <span>{$t("Tanınan Belge Dili (Karakter Boşluk Düzeltmesi):")}</span>
           </div>
           <select
             bind:value={exportLanguage}
             class="rounded-xl border border-zinc-300 bg-white px-3 py-1.5 text-xs font-semibold text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 shadow-xs"
           >
-            <option value="tr">Türkçe (ç, ğ, ı, ö, ş, ü otomatik koruma)</option>
-            <option value="en">İngilizce - US</option>
-            <option value="de">Almanca - DE</option>
-            <option value="fr">Fransızca - FR</option>
+            <option value="tr">{$t("Türkçe (ç, ğ, ı, ö, ş, ü otomatik koruma)")}</option>
+            <option value="en">{$t("İngilizce - US")}</option>
+            <option value="de">{$t("Almanca - DE")}</option>
+            <option value="fr">{$t("Fransızca - FR")}</option>
           </select>
         </div>
 
         <!-- Butonlar -->
         <div class="mt-6 flex items-center justify-end gap-3 pt-4 border-t border-zinc-100 dark:border-zinc-800">
           <ActionButton
-            label="Dönüştür ve Dışa Aktar"
-            icon={FileText}
+            label={$t("Dönüştür ve Dışa Aktar")}
             {busy}
             onClick={exportDocumentFormat}
-          />
+          >
+            <FileText size={16} />
+          </ActionButton>
         </div>
       </div>
     </PythonGatekeeper>
@@ -827,7 +888,7 @@
       <div class="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 bg-white p-3.5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900 text-sm">
         <div class="flex flex-wrap items-center gap-3">
           <span class="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-            {selection.size} / {items.length} sayfa seçili
+            {$t("{selected} / {n} sayfa seçili", { selected: selection.size, n: items.length })}
           </span>
 
           <button
@@ -835,34 +896,34 @@
             class="rounded-lg border border-zinc-300 bg-zinc-100 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
             on:click={toggleSelectAll}
           >
-            {selection.size === items.length && items.length > 0 ? "Seçimi Kaldır" : "Tümünü Seç"}
+            {selection.size === items.length && items.length > 0 ? $t("Seçimi Kaldır") : $t("Tümünü Seç")}
           </button>
 
           <div class="h-4 w-px bg-zinc-200 dark:bg-zinc-800"></div>
 
           <!-- Format (PNG / JPG) -->
           <div class="flex items-center gap-1.5">
-            <span class="text-xs font-medium text-zinc-500 dark:text-zinc-400">Format:</span>
+            <span class="text-xs font-medium text-zinc-500 dark:text-zinc-400">{$t("Format:")}</span>
             <select
               bind:value={imageFormat}
               class="rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-xs font-semibold text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
             >
-              <option value="png">PNG (Şeffaf / Kayıpsız)</option>
-              <option value="jpg">JPG (Kompakt Boyut)</option>
+              <option value="png">{$t("PNG (Kayıpsız)")}</option>
+              <option value="jpg">{$t("JPG (Kompakt Boyut)")}</option>
             </select>
           </div>
 
           <!-- DPI Çözünürlük -->
           <div class="flex items-center gap-1.5">
-            <span class="text-xs font-medium text-zinc-500 dark:text-zinc-400">Çözünürlük:</span>
+            <span class="text-xs font-medium text-zinc-500 dark:text-zinc-400">{$t("Çözünürlük:")}</span>
             <select
-              bind:value={imageScale}
+              bind:value={imageDpi}
               class="rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-xs font-semibold text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
             >
-              <option value={3}>216 DPI (Önerilen / Yüksek)</option>
-              <option value={2}>144 DPI (Orta Kalite)</option>
-              <option value={1}>72 DPI (Düşük / Hızlı)</option>
-              <option value={4}>300 DPI (Baskı Kalitesi)</option>
+              <option value={216}>{$t("216 DPI (Önerilen / Yüksek)")}</option>
+              <option value={144}>{$t("144 DPI (Orta Kalite)")}</option>
+              <option value={72}>{$t("72 DPI (Düşük / Hızlı)")}</option>
+              <option value={300}>{$t("300 DPI (Baskı Kalitesi)")}</option>
             </select>
           </div>
         </div>
@@ -873,11 +934,11 @@
             class="rounded-xl bg-rose-500 hover:bg-rose-600 px-4 py-2 text-xs font-bold text-white shadow transition-all active:scale-95"
             on:click={handleCancelConversion}
           >
-            Vazgeç
+            {$t("Vazgeç")}
           </button>
         {:else}
           <ActionButton
-            label={`Seçili Sayfaları Dışa Aktar (${selection.size})`}
+            label={$t("Seçili Sayfaları Dışa Aktar ({n})", { n: selection.size })}
             {busy}
             disabled={selection.size === 0}
             onClick={exportImages}
@@ -891,7 +952,6 @@
         renderPage={pdfDoc.renderPage}
         rotatable
         removable
-        reorderable
         showCheckbox={true}
         onToggleSelect={(i) => {
           const next = new Set(selection);
@@ -905,21 +965,7 @@
         }}
         onRemove={(i) => {
           items = items.filter((_, j) => j !== i);
-        }}
-        onReorder={(from, to) => {
-          const next = [...items];
-          const [moved] = next.splice(from, 1);
-          next.splice(to, 0, moved);
-          items = next;
-        }}
-        onReorderMultiple={(indices, target) => {
-          const moving = indices.map((i) => items[i]);
-          const movingSet = new Set(indices);
-          const targetItem = items[target];
-          const remaining = items.filter((_, i) => !movingSet.has(i));
-          let insertPos = remaining.indexOf(targetItem);
-          if (insertPos === -1) insertPos = Math.min(target, remaining.length);
-          items = [...remaining.slice(0, insertPos), ...moving, ...remaining.slice(insertPos)];
+          selection = new Set([...selection].filter((j) => j !== i).map((j) => (j > i ? j - 1 : j)));
         }}
       />
     {/if}
@@ -935,7 +981,7 @@
     <div class="flex items-center gap-2.5">
       <CheckCircle2 size={17} class="shrink-0 text-emerald-600 dark:text-emerald-400" />
       <span>
-        <strong>Desteklenen Dosya Formatları:</strong> Görsellerinizi veya metin belgelerinizi sıralayarak yüksek çözünürlüklü tek bir PDF belgesi oluşturun.
+        <strong>{$t("Desteklenen Dosya Formatları:")}</strong> {$t("Görsellerinizi veya metin belgelerinizi sıralayarak yüksek çözünürlüklü tek bir PDF belgesi oluşturun.")}
       </span>
     </div>
     <div class="flex flex-wrap items-center gap-1.5 font-bold pl-7">
@@ -954,7 +1000,7 @@
     <FileDropzone
       extensions={ALL_ALLOWED_EXTS}
       multiple
-      label="PDF yapılacak görselleri veya metinleri buraya sürükleyin ya da seçin"
+      label={$t("PDF yapılacak görselleri veya metinleri buraya sürükleyin ya da seçin")}
       onFiles={validateAndAddFiles}
     />
   {:else}
@@ -962,7 +1008,7 @@
     <div class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 bg-white p-3.5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900 text-sm">
       <div class="flex flex-wrap items-center gap-2">
         <span class="text-xs font-bold text-zinc-800 dark:text-zinc-200 mr-1">
-          Toplam {images.length} dosya eklendi
+          {$t("Toplam {n} dosya eklendi", { n: images.length })}
         </span>
         <button
           type="button"
@@ -970,7 +1016,7 @@
           on:click={toggleSelectAllImages}
           disabled={busy}
         >
-          {selectedImageIndices.length === images.length && images.length > 0 ? "Seçimi Kaldır" : "Tümünü Seç"}
+          {selectedImageIndices.length === images.length && images.length > 0 ? $t("Seçimi Kaldır") : $t("Tümünü Seç")}
         </button>
         <button
           type="button"
@@ -982,7 +1028,7 @@
           on:click={clearImageSelections}
         >
           <X size={13} strokeWidth={2.5} />
-          Seçimleri İptal Et ({selectedImageIndices.length})
+          {$t("Seçimleri İptal Et ({n})", { n: selectedImageIndices.length })}
         </button>
         {#if selectedImageIndices.length > 0}
           <button
@@ -991,7 +1037,7 @@
             on:click={deleteSelectedImages}
           >
             <Trash2 size={13} />
-            Seçilenleri Sil ({selectedImageIndices.length})
+            {$t("Seçilenleri Sil ({n})", { n: selectedImageIndices.length })}
           </button>
         {/if}
         <button
@@ -1000,34 +1046,25 @@
           on:click={clearAllImages}
           disabled={busy}
         >
-          Tümünü Temizle
+          {$t("Tümünü Temizle")}
         </button>
       </div>
 
       <div class="flex items-center gap-3">
-        {#if busy}
-          <button
-            type="button"
-            class="rounded-xl bg-rose-500 hover:bg-rose-600 px-4 py-2 text-xs font-bold text-white shadow transition-all active:scale-95"
-            on:click={handleCancelConversion}
-          >
-            Vazgeç
-          </button>
-        {:else}
-          <ActionButton
-            label={`PDF Oluştur (${images.length} Sayfa)`}
-            {busy}
-            disabled={images.length === 0}
-            onClick={convertToPdf}
-          />
-        {/if}
+        <!-- No cancel button: once started, the core cannot stop this. -->
+        <ActionButton
+          label={$t("PDF Oluştur ({n} Sayfa)", { n: images.length })}
+          {busy}
+          disabled={busy}
+          onClick={convertToPdf}
+        />
       </div>
     </div>
 
     <!-- Active Process Progress Bar -->
     {#if busy && progress >= 0}
       <div class="mb-4">
-        <ProgressBar percent={progress} label={progressText || "PDF dosyası oluşturuluyor"} />
+        <ProgressBar percent={progress} label={progressText || $t("PDF dosyası oluşturuluyor")} />
       </div>
     {/if}
 
@@ -1036,7 +1073,7 @@
       <FileDropzone
         extensions={ALL_ALLOWED_EXTS}
         multiple
-        label="+ Daha Fazla Dosya Ekle (Sürükleyin veya tıklayın)"
+        label={$t("+ Daha Fazla Dosya Ekle (Sürükleyin veya tıklayın)")}
         onFiles={validateAndAddFiles}
       />
     </div>
@@ -1053,8 +1090,8 @@
         </span>
         <span>
           {activeDragImgIndices.length > 1
-            ? `${activeDragImgIndices.length} Dosya Taşınıyor`
-            : `Dosya Taşınıyor`}
+            ? $t("{n} Dosya Taşınıyor", { n: activeDragImgIndices.length })
+            : $t("Dosya Taşınıyor")}
         </span>
       </div>
     {/if}
@@ -1093,10 +1130,10 @@
           <div
             class="relative flex h-36 w-full items-center justify-center overflow-hidden rounded-xl bg-zinc-100 dark:bg-zinc-800/60"
           >
-            {#if img.endsWith(".txt") || img.endsWith(".csv")}
+            {#if ["txt", "csv"].includes(extension(img))}
               <div class="flex flex-col items-center justify-center p-3 text-center text-zinc-500">
                 <FileText size={32} class="mb-1 text-cyan-600" />
-                <span class="text-[10px] font-bold uppercase">{img.split('.').pop()} Belgesi</span>
+                <span class="text-[10px] font-bold uppercase">{$t("{ext} Belgesi", { ext: String(img.split(".").pop()) })}</span>
               </div>
             {:else}
               <ImageThumb path={img} alt={baseName(img)} />
@@ -1110,7 +1147,7 @@
                   {isSelected
                     ? 'border-indigo-600 bg-indigo-600 text-white font-bold scale-105 shadow-indigo-500/40'
                     : 'border-zinc-400 bg-white/95 text-transparent hover:border-indigo-500 hover:scale-105 dark:border-zinc-500 dark:bg-zinc-800/95'}"
-                title={isSelected ? "Seçimi Kaldır" : "Dosyayı Seç"}
+                title={isSelected ? $t("Seçimi Kaldır") : $t("Dosyayı Seç")}
                 on:click|stopPropagation={() => toggleImageSelect(i)}
               >
                 {#if isSelected}
@@ -1127,7 +1164,7 @@
                 <button
                   type="button"
                   class="rounded-md bg-zinc-900/80 p-1 text-white opacity-80 hover:bg-indigo-600 hover:opacity-100 shadow transition-all"
-                  title="Büyük Önizleme"
+                  title={$t("Büyük Önizleme")}
                   on:click|stopPropagation={() => (imageModalIndex = i)}
                 >
                   <Maximize2 size={13} />
@@ -1135,7 +1172,7 @@
                 <button
                   type="button"
                   class="rounded-md bg-zinc-900/80 p-1 text-white opacity-80 hover:bg-red-600 hover:opacity-100 shadow transition-all"
-                  title="Listeden Kaldır"
+                  title={$t("Listeden Kaldır")}
                   on:click|stopPropagation={() => removeImage(i)}
                 >
                   <Trash2 size={13} />
@@ -1149,7 +1186,7 @@
             <button
               type="button"
               class="flex h-6 w-6 items-center justify-center rounded text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-20 disabled:hover:bg-transparent dark:text-zinc-400 dark:hover:bg-zinc-800"
-              title="Öne Taşı"
+              title={$t("Öne Taşı")}
               disabled={i === 0}
               on:click|stopPropagation={() => moveImage(i, i - 1)}
             >
@@ -1163,7 +1200,7 @@
             <button
               type="button"
               class="flex h-6 w-6 items-center justify-center rounded text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-20 disabled:hover:bg-transparent dark:text-zinc-400 dark:hover:bg-zinc-800"
-              title="Arkaya Taşı"
+              title={$t("Arkaya Taşı")}
               disabled={i === images.length - 1}
               on:click|stopPropagation={() => moveImage(i, i + 1)}
             >
@@ -1179,9 +1216,8 @@
 <!-- Modals -->
 {#if previewIndex !== null && pdfDoc}
   <PreviewModal
-    page={items[previewIndex].page}
-    pageCount={pdfDoc.pageCount}
-    rotation={0}
+    {items}
+    index={previewIndex}
     renderPage={pdfDoc.renderPage}
     onClose={() => (previewIndex = null)}
   />

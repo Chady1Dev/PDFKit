@@ -21,6 +21,7 @@
     type ConversionProgress,
   } from "../api";
   import { pushToast } from "../stores";
+  import { t, tr } from "../i18n";
   import ActionButton from "./ActionButton.svelte";
   import PythonGatekeeper from "./PythonGatekeeper.svelte";
 
@@ -59,7 +60,7 @@
       } catch (e) {
         console.error("Cancel conversion error:", e);
       }
-      pushToast("Dönüştürme işlemi durduruldu ve iptal edildi", "info");
+      pushToast(tr("Dönüştürme işlemi durduruldu ve iptal edildi"), "info");
       onClose();
     } else {
       onClose();
@@ -71,26 +72,26 @@
     isCancelled = false;
     busy = true;
     progress = 0;
-    progressText = "Başlatılıyor...";
+    progressText = tr("Başlatılıyor...");
 
     try {
       unlistenProgress = await listen<ConversionProgress>("conversion-progress", (event) => {
         const p = event.payload;
         progress = p.percent;
         if (p.current > 0 && p.total > 0) {
-          const stageName =
+          const counts = { current: p.current, total: p.total, percent: p.percent };
+          progressText =
             p.stage === "parse"
-              ? "Sayfa Çözümleniyor"
+              ? tr("Sayfa Çözümleniyor: Sayfa {current} / {total} (%{percent})", counts)
               : p.stage === "write"
-                ? "Word Sayfası Oluşturuluyor"
+                ? tr("Word Sayfası Oluşturuluyor: Sayfa {current} / {total} (%{percent})", counts)
                 : p.stage === "pptx_page"
-                  ? "Slayt Oluşturuluyor"
-                  : "İşleniyor";
-          progressText = `${stageName}: Sayfa ${p.current} / ${p.total} (%${p.percent})`;
+                  ? tr("Slayt Oluşturuluyor: Sayfa {current} / {total} (%{percent})", counts)
+                  : tr("İşleniyor: Sayfa {current} / {total} (%{percent})", counts);
         } else if (p.stage === "done" || p.percent >= 100) {
-          progressText = "Dönüştürme Tamamlandı (%100)";
+          progressText = tr("Dönüştürme Tamamlandı (%100)");
         } else {
-          progressText = `Dönüştürme başlatılıyor...`;
+          progressText = tr("Dönüştürme başlatılıyor...");
         }
       });
 
@@ -98,7 +99,7 @@
 
       if (selectedFormat === "jpeg") {
         const outPath = await save({
-          filters: [{ name: "Görsel", extensions: [imageSubFormat] }],
+          filters: [{ name: tr("Görsel"), extensions: [imageSubFormat] }],
           defaultPath: `${stem}.${imageSubFormat}`,
         });
         if (!outPath) {
@@ -116,8 +117,8 @@
           const bytes = new Uint8Array(await blob.arrayBuffer());
           await writeBinaryFile(outPath, bytes);
           if (isCancelled) return;
-          pushToast(`Sayfa ${doc.currentPage} görsel olarak kaydedildi: ${baseName(outPath)}`, "success", {
-            label: "Klasöre Git",
+          pushToast(tr("Sayfa {page} görsel olarak kaydedildi: {name}", { page: doc.currentPage, name: baseName(outPath) }), "success", {
+            label: tr("Klasöre Git"),
             path: outPath,
           });
           onClose();
@@ -132,7 +133,7 @@
             ? "Microsoft Excel"
             : ext === "pptx"
             ? "Microsoft PowerPoint"
-            : "Metin Belgesi";
+            : tr("Metin Belgesi");
 
         const outPath = await save({
           filters: [{ name: formatName, extensions: [ext] }],
@@ -154,11 +155,11 @@
               const t = await doc.handle.getPageText(p);
               pagesText.push({ page: p, text: t });
             } catch (err) {
-              console.warn(`Sayfa ${p} metin çıkarma hatası:`, err);
+              console.warn(`Sayfa ${p} metin çıkarma hatası:`, err); // i18n-ignore
               pagesText.push({ page: p, text: "" });
             }
             progress = Math.round((p / doc.pageCount) * 100);
-            progressText = `Sayfa ${p} / ${doc.pageCount} dönüştürülüyor... (%${progress})`;
+            progressText = tr("Sayfa {current} / {total} dönüştürülüyor... (%{percent})", { current: p, total: doc.pageCount, percent: progress });
           }
         }
 
@@ -168,8 +169,8 @@
 
         if (!busy || isCancelled) return;
 
-        pushToast(`${formatName} olarak başarıyla dönüştürüldü: ${baseName(outPath)}`, "success", {
-          label: "Klasöre Git",
+        pushToast(tr("{format} olarak başarıyla dönüştürüldü: {name}", { format: formatName, name: baseName(outPath) }), "success", {
+          label: tr("Klasöre Git"),
           path: outPath,
         });
         onClose();
@@ -181,10 +182,10 @@
         if (msg.includes("iptal edildi") || msg.includes("cancelled")) {
           return;
         }
-        if (msg.includes("başka bir programda açık") || msg.includes("Dosya başka bir programda açık")) {
-          pushToast("Dosya başka bir programda açık (!)", "error");
+        if (msg.includes("başka bir programda açık") || msg.includes("Dosya başka bir programda açık")) { // i18n-ignore
+          pushToast(tr("Dosya başka bir programda açık (!)"), "error");
         } else {
-          pushToast(`Dönüştürme hatası: ${msg}`, "error");
+          pushToast(tr("Dönüştürme hatası: {error}", { error: tr(msg) }), "error");
         }
       }
     } finally {
@@ -213,7 +214,7 @@
         <div class="mb-4 flex items-center justify-between">
           <div class="flex items-center gap-2.5 text-sm font-bold text-zinc-900 dark:text-zinc-100">
             <RotateCw size={18} class="animate-spin text-indigo-600 dark:text-indigo-400" />
-            <span>{progressText || "Dönüştürülüyor..."}</span>
+            <span>{progressText || $t("Dönüştürülüyor...")}</span>
           </div>
           <span class="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white shadow-xs">
             {Math.round(progress)}%
@@ -228,13 +229,13 @@
         </div>
 
         <div class="mt-5 flex items-center justify-between border-t border-zinc-100 pt-4 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
-          <span>İşlem büyük belgelerde daha uzun sürebilir.</span>
+          <span>{$t("İşlem büyük belgelerde daha uzun sürebilir.")}</span>
           <button
             type="button"
             class="rounded-xl bg-rose-600 hover:bg-rose-700 active:scale-95 px-4 py-2 font-bold text-white shadow transition-all"
             on:click={handleCancel}
           >
-            Vazgeç / İptal Et
+            {$t("Vazgeç / İptal Et")}
           </button>
         </div>
       </div>
@@ -242,12 +243,12 @@
       <!-- Header (Fixed top) -->
       <div class="flex items-center justify-between px-5 sm:px-6 pt-4 pb-3 border-b border-zinc-100 dark:border-zinc-800 shrink-0">
         <h3 class="text-sm font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-          Hedef Çıktı Formatı Seçin
+          {$t("Hedef Çıktı Formatı Seçin")}
         </h3>
         <button
           class="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 transition-colors"
           on:click={handleCancel}
-          aria-label="Kapat"
+          aria-label={$t("Kapat")}
         >
           <X size={18} />
         </button>
@@ -271,15 +272,15 @@
               </div>
               <div>
                 <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Microsoft Word</h5>
-                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">.docx formatı</p>
+                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">{$t(".docx formatı")}</p>
               </div>
             </div>
             <input type="radio" bind:group={selectedFormat} value="docx" class="accent-blue-600 h-4 w-4 mt-1" />
           </div>
           <div class="mt-3 flex items-center justify-between text-[11px]">
-            <span class="text-zinc-500 dark:text-zinc-400">Gelişmiş Düzen Analizi</span>
+            <span class="text-zinc-500 dark:text-zinc-400">{$t("Gelişmiş Düzen Analizi")}</span>
             <span class="rounded bg-blue-100 px-2 py-0.5 font-bold text-blue-700 dark:bg-blue-900/60 dark:text-blue-300">
-              %99 Uyumlu
+              {$t("%99 Uyumlu")}
             </span>
           </div>
         </label>
@@ -298,13 +299,13 @@
               </div>
               <div>
                 <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Microsoft PowerPoint</h5>
-                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">.pptx sunum slaytları</p>
+                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">{$t(".pptx sunum slaytları")}</p>
               </div>
             </div>
             <input type="radio" bind:group={selectedFormat} value="pptx" class="accent-orange-600 h-4 w-4 mt-1" />
           </div>
           <div class="mt-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-            16:9 Sunum Slaytları
+            {$t("16:9 Sunum Slaytları")}
           </div>
         </label>
 
@@ -322,13 +323,13 @@
               </div>
               <div>
                 <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Microsoft Excel</h5>
-                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">.xlsx hesap tablosu</p>
+                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">{$t(".xlsx hesap tablosu")}</p>
               </div>
             </div>
             <input type="radio" bind:group={selectedFormat} value="xlsx" class="accent-emerald-600 h-4 w-4 mt-1" />
           </div>
           <div class="mt-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-            Tablo & Veri Ayrıştırma
+            {$t("Tablo & Veri Ayrıştırma")}
           </div>
         </label>
 
@@ -345,14 +346,14 @@
                 <AlignLeft size={20} />
               </div>
               <div>
-                <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Düz Metin</h5>
-                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">.txt metin dosyası</p>
+                <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">{$t("Düz Metin")}</h5>
+                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">{$t(".txt metin dosyası")}</p>
               </div>
             </div>
             <input type="radio" bind:group={selectedFormat} value="txt" class="accent-indigo-600 h-4 w-4 mt-1" />
           </div>
           <div class="mt-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-            Evrensel Metin Standartı
+            {$t("Evrensel Metin Standartı")}
           </div>
         </label>
 
@@ -369,8 +370,8 @@
                 <Image size={20} />
               </div>
               <div>
-                <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Sayfa Görseli</h5>
-                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">Mevcut sayfayı yüksek çözünürlüklü görsel olarak kaydet</p>
+                <h5 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">{$t("Sayfa Görseli")}</h5>
+                <p class="text-[11px] text-zinc-500 dark:text-zinc-400">{$t("Mevcut sayfayı yüksek çözünürlüklü görsel olarak kaydet")}</p>
               </div>
             </div>
             <div class="flex items-center gap-2">
@@ -379,8 +380,8 @@
                 on:click|stopPropagation
                 class="rounded-lg border border-zinc-300 bg-white px-2 py-1 text-xs font-bold text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
               >
-                <option value="png">PNG (Kayıpsız)</option>
-                <option value="jpeg">JPEG (Kompakt)</option>
+                <option value="png">{$t("PNG (Kayıpsız)")}</option>
+                <option value="jpeg">{$t("JPEG (Kompakt)")}</option>
               </select>
               <input type="radio" bind:group={selectedFormat} value="jpeg" class="accent-violet-600 h-4 w-4 mt-1" />
             </div>
@@ -389,21 +390,21 @@
       </div>
 
       {#if selectedFormat === "docx" || selectedFormat === "pptx" || selectedFormat === "xlsx"}
-        <PythonGatekeeper compact={true} requiredFormat={selectedFormat} on:bypass={() => (selectedFormat = "jpeg")}>
+        <PythonGatekeeper compact={true} requiredFormat={selectedFormat} on:bypass={() => (selectedFormat = "xlsx")}>
           <!-- Language selector -->
           <div class="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-zinc-100 dark:border-zinc-800">
             <div class="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
               <Info size={15} />
-              <span>Tanınan Belge Dili (Karakter Boşluk Düzeltmesi):</span>
+              <span>{$t("Tanınan Belge Dili (Karakter Boşluk Düzeltmesi):")}</span>
             </div>
             <select
               bind:value={language}
               class="rounded-xl border border-zinc-300 bg-white px-3 py-1.5 text-xs font-semibold text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 shadow-xs"
             >
-              <option value="tr">Türkçe (ç, ğ, ı, ö, ş, ü otomatik koruma)</option>
-              <option value="en">İngilizce - US</option>
-              <option value="de">Almanca - DE</option>
-              <option value="fr">Fransızca - FR</option>
+              <option value="tr">{$t("Türkçe (ç, ğ, ı, ö, ş, ü otomatik koruma)")}</option>
+              <option value="en">{$t("İngilizce - US")}</option>
+              <option value="de">{$t("Almanca - DE")}</option>
+              <option value="fr">{$t("Fransızca - FR")}</option>
             </select>
           </div>
 
@@ -414,14 +415,15 @@
               class="rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-xs font-bold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 transition-colors"
               on:click={handleCancel}
             >
-              Vazgeç
+              {$t("Vazgeç")}
             </button>
             <ActionButton
-              label="Dönüştür ve Dışa Aktar"
-              icon={FileText}
+              label={$t("Dönüştür ve Dışa Aktar")}
               {busy}
               onClick={handleConvert}
-            />
+            >
+              <FileText size={15} />
+            </ActionButton>
           </div>
         </PythonGatekeeper>
       {:else}
@@ -429,16 +431,16 @@
           <div class="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-zinc-100 dark:border-zinc-800">
             <div class="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
               <Info size={15} />
-              <span>Tanınan Belge Dili (Karakter Boşluk Düzeltmesi):</span>
+              <span>{$t("Tanınan Belge Dili (Karakter Boşluk Düzeltmesi):")}</span>
             </div>
             <select
               bind:value={language}
               class="rounded-xl border border-zinc-300 bg-white px-3 py-1.5 text-xs font-semibold text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 shadow-xs"
             >
-              <option value="tr">Türkçe (ç, ğ, ı, ö, ş, ü otomatik koruma)</option>
-              <option value="en">İngilizce - US</option>
-              <option value="de">Almanca - DE</option>
-              <option value="fr">Fransızca - FR</option>
+              <option value="tr">{$t("Türkçe (ç, ğ, ı, ö, ş, ü otomatik koruma)")}</option>
+              <option value="en">{$t("İngilizce - US")}</option>
+              <option value="de">{$t("Almanca - DE")}</option>
+              <option value="fr">{$t("Fransızca - FR")}</option>
             </select>
           </div>
         {/if}
@@ -450,14 +452,15 @@
             class="rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-xs font-bold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 transition-colors"
             on:click={handleCancel}
           >
-            Vazgeç
+            {$t("Vazgeç")}
           </button>
           <ActionButton
-            label="Dönüştür ve Dışa Aktar"
-            icon={FileText}
+            label={$t("Dönüştür ve Dışa Aktar")}
             {busy}
             onClick={handleConvert}
-          />
+          >
+            <FileText size={15} />
+          </ActionButton>
         </div>
       {/if}
       </div>

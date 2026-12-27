@@ -17,8 +17,8 @@
 
 <br/>
 
-[📥 Windows Kurulum Paketi (.exe)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.1.0/PDFkit_1.1.0_x64-setup.exe) • 
-[🏢 Kurumsal Dağıtım Paketi (.msi)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.1.0/PDFkit_1.1.0_x64_tr-TR.msi) • 
+[📥 Windows Kurulum Paketi (.exe)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.2.0/PDFkit_1.2.0_x64-setup.exe) • 
+[🏢 Kurumsal Dağıtım Paketi (.msi)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.2.0/PDFkit_1.2.0_x64_tr-TR.msi) • 
 [📖 Teknik Dokümantasyon](DOCUMENTATION.md)
 
 </div>
@@ -48,7 +48,7 @@ Günlük belge işlemlerinde genellikle iki seçenek arasında kalınır:
 | :--- | :---: | :---: | :---: |
 | **Lisans** | Ücretsiz, açık kaynak | Ücretsiz, kapalı kaynak | Ücretsiz, açık kaynak |
 | **Platform** | Windows | Windows, macOS, mobil | Windows, macOS, Linux |
-| **Kurulum boyutu** | **14 MB** | ~1.1 GB | ~340 MB  |
+| **Kurulum boyutu** | **18 MB** | ~1.1 GB | ~340 MB  |
 | **PDF Edit - Ram Kullanımı** | **~300 MB** | ~620 MB | ~ Kilitlendi / Yanıt vermedi  |
 | **Hesap / internet** | Gerekmez *(%100 Çevrimdışı)* | Bazı özellikler hesap ister | Gerekmez |
 
@@ -63,6 +63,7 @@ Günlük belge işlemlerinde genellikle iki seçenek arasında kalınır:
 | Şifreleme ve izinler | ✅ | ❌ Ücretli sürümde | ✅ Dışa aktarırken |
 | Sıkıştırma | ✅ | ❌ Ücretli sürümde | ⚠️ Dışa aktarırken |
 | Kalıcı sansürleme | ✅ | ❌ Ücretli sürümde | ⚠️ Tüm belge resme çevrilir |
+| Taranmış belgede metin tanıma (OCR) | ✅ | ❌ Ücretli sürümde | ❌ |
 | Filigran temizleme | ✅ | ❌ Ücretli sürümde | ❌ |
 | PDF → Word / Excel / PowerPoint | ✅ *(Word ve PPTx için Python gerekir)* | ❌ Ücretli sürümde | ❌ |
 | Belge düzenini koruma | ✅ | ✅ | ⚠️ PDF çizim olarak açılır, düzen kayabilir |
@@ -82,10 +83,14 @@ https://github.com/user-attachments/assets/a4c56783-6342-4612-a137-90294922c5ff
 ## ✨ Öne Çıkan Özellikler
 
 ### 🛡️ 1. Sıfır Ağ İletişimi (Zero-Network)
-Uygulama katı bir İçerik Güvenlik Politikası (CSP) ile derlenmiştir. Dışarıya hiçbir HTTP/WebSocket isteği atamaz; telemetri, veri toplama veya gizli arka plan servisleri barındırmaz.
+Belgeleriniz bilgisayarınızdan hiç çıkmaz. Arayüz, dış adreslerin tamamını engelleyen katı bir İçerik Güvenlik Politikası (CSP) ile çalışır, Rust çekirdeğinde ağ kütüphanesi bulunmaz; telemetri, veri toplama veya arka plan servisi yoktur.
+
+Tek istisna sizin başlattığınız bir işlemdir: Office dönüşümü için isteğe bağlı **"Python kur"** düğmesi, Python'u ve paketlerini resmî kaynaklarından (winget ve PyPI) indirir. Siz tıklamadan hiçbir şey indirilmez; [çevrimdışı kurulum](DOCUMENTATION.md#23-python-bağımlılıkları) da mümkündür.
 
 ### 🪓 2. Kalıcı ve Fiziksel Sansürleme (Redaction)
-Geleneksel araçlar metnin üstünü sadece siyah bir kutuyla örter; altındaki yazı kopyalanabilir. PDFkit'te sansür uygulanan sayfadaki **orijinal metin, yazı tipi ve karakter baytları dosyadan kalıcı olarak silinir.** Bilgi asla geri döndürülemez.
+Geleneksel araçlar metnin üstünü sadece siyah bir kutuyla örter; altındaki yazı kopyalanabilir. PDFkit'te sansür uygulanan sayfa görüntüye çevrilir ve **özgün sayfaya ait her şey dosyadan silinir:** metin, taranmış görüntüler, form değerleri, bağlantılar ve etiketler. Silinmesi gereken bir nesne dosyada kalırsa PDFkit dosyayı kaydetmez.
+
+Sansür, işaretlediğiniz sayfalarda geçerlidir. Aynı bilgi başka bir sayfada veya dosya ekinde de varsa orayı da sansürleyin ve **Metadata & Gizli Veri Temizleyici**'yi çalıştırın.
 
 ### 🎯 3. Akıllı Filigran Temizleme
 Üniversite ders notları, açıköğretim sınav soruları ve resmi taslak evraklardaki şeffaf veya çapraz filigranları içerik akışını bozmadan tek tıkla temizler. Üst bilgi, gövde ve alt bilgi bölgeleri seçilerek temizlik yapılabilir.
@@ -97,17 +102,21 @@ Geleneksel araçlar metnin üstünü sadece siyah bir kutuyla örter; altındaki
 - **Sayfa Yönetimi:** Sayfaları sürükle-bırak yöntemiyle sıralama, döndürme, silme, bölme ve birleştirme.
 - **İçerik Düzenleme:** Metin, şekil, vurgulama ve el yazısı imza ekleme.
 - **Form Doldurma:** AcroForm alanlarını algılama ve Türkçe karakter desteğiyle doldurma.
-- **Güvenlik & Kurumsal Araçlar:** AES-256 şifreleme ve izin kısıtlama, şifreli PDF'leri editör ve karşılaştırma ekranında anında bellekte açma, **PAdES E-İmza / Mali Mühür** sertifika & `/ByteRange` doğrulaması ve tek tıkla **Metadata & Gizli Veri Temizleyici (Sanitize)**.
+- **Editörde Metin ve Yer İmleri:** Eklediğiniz yazılar aranabilir ve kopyalanabilir gerçek metin olarak kaydedilir; belgenin yer imleri kenar çubuğunda görünür.
+- **Metin Tanıma (OCR):** Taranmış belgeleri aranabilir yapar veya metnini TXT olarak kaydeder. Windows'un yerleşik tanıma motorunu kullanır; tamamen çevrimdışıdır ve Windows'ta yüklü dilleri tanır.
+- **Güvenlik & Kurumsal Araçlar:** AES-256 şifreleme ve izin kısıtlama, şifreli PDF'leri editör ve karşılaştırma ekranında anında bellekte açma ve tek tıkla **Metadata & Gizli Veri Temizleyici (Sanitize)**.
+- **E-İmza / Mali Mühür Doğrulama (PAdES):** Belgenin imzadan sonra değişip değişmediğini kriptografik olarak, sertifikanın bilgisayarınızda güvenilir olup olmadığını da ayrıca denetler. Çevrimdışı çalıştığı için sertifikanın iptal edilip edilmediğine bakmaz.
 - **PDF Karşılaştırma:** İki PDF belgesini yan yana metin, piksel ve yapısal olarak kıyaslama; çevrimdışı HTML/CSV/JSON rapor dışa aktarma.
 - **Hızlı Komut Paleti (`Ctrl + K`):** Sayfa atlama, araç geçişi, koyu mod ve son dosyalara klavyeden anında erişim.
 - **Sıkıştırma:** Kayıpsız veya dengeli sıkıştırma profilleri.
-- **Doğrudan Yazdırma:** Windows yazıcı sürücüleriyle doğrudan iletişim.
+- **Doğrudan Yazdırma:** Yazıcının kendi çözünürlüğünde (600 DPI'a kadar) net çıktı; ölçekleme, kâğıda birden çok sayfa ve harmanlama.
+- **Türkçe ve İngilizce arayüz.**
 
 ---
 
 ## 📦 Office Dönüşümü İçin Python (İsteğe Bağlı)
 
-PDFkit'in tüm temel özellikleri (düzenleme, sansür, sayfa araçları, filigran, formlar) **hiçbir ek kurulum gerektirmeden** çalışır. Word ve PowerPoint dönüşümleri için bilgisayarınızda Python bulunması önerilir:
+PDFkit'in tüm temel özellikleri (düzenleme, sansür, sayfa araçları, OCR, filigran, formlar) **hiçbir ek kurulum gerektirmeden** çalışır. Python yalnızca Word ve PowerPoint dönüşümü için gerekir; Excel ve TXT dönüşümü Python olmadan da, daha sade bir biçimde çalışır.
 
 ---
 
@@ -117,14 +126,13 @@ PDFkit; Active Directory (GPO), Microsoft Intune, SCCM veya PDQ Deploy ile merke
 
 ```powershell
 # Sessiz (Silent) Kurulum
-msiexec.exe /i "PDFkit_1.1.0_x64_tr-TR.msi" /qn /norestart
+msiexec.exe /i "PDFkit_1.2.0_x64_tr-TR.msi" /qn /norestart
 
 # Sessiz Kaldırma
-msiexec.exe /x "PDFkit_1.1.0_x64_tr-TR.msi" /qn /norestart
+msiexec.exe /x "PDFkit_1.2.0_x64_tr-TR.msi" /qn /norestart
 ```
 Detaylı bilgi için [DOCUMENTATION.md](DOCUMENTATION.md) dosyasına göz atabilirsiniz.
 
-> 📌 **Önemli Not:** En iyi sonuç için lütfen uygulamanın en güncel sürümünü kullanın. PDF'ten Word, Excel ve PowerPoint'e dönüştürme motorumuz düzenli olarak güncellenip iyileştirilmektedir.
 ---
 
 ## 🔒 Windows SmartScreen Bildirimi

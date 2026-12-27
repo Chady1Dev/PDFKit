@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { invokeBytes, invokeFrame, toBytes, unpackFrame, type Bytes } from "./ipc";
 
 /** Mirrors `PdfInfo` in src-tauri/src/types.rs */
 export interface PdfInfo {
@@ -66,12 +67,41 @@ export const imagesToPdf = (inputs: string[], output: string) =>
   invoke<OpResult>("images_to_pdf", { inputs, output });
 
 export const writeBinaryFile = (path: string, data: Uint8Array) =>
-  invoke<void>("write_binary_file", { path, data });
+  invokeFrame<void>("write_binary_file", { path }, [data]);
 
-export const readBinaryFile = async (path: string): Promise<Uint8Array> => {
-  const bytes = await invoke<number[] | Uint8Array>("read_binary_file", { path });
-  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-};
+export const readBinaryFile = (path: string): Promise<Uint8Array> =>
+  invokeBytes("read_binary_file", { path });
+
+/** Mirrors `OpenDocumentMeta` in src-tauri/src/commands/document.rs */
+interface OpenDocumentMeta {
+  encrypted: boolean;
+  page_count: number | null;
+  version: string;
+  size: number;
+  clean: boolean;
+  has_annotations: boolean;
+}
+
+export interface OpenedDocument extends OpenDocumentMeta {
+  /** A view into a larger buffer; hand it to `openPdf` with `transfer`. */
+  pdf: Uint8Array;
+  /** Editable PDFKit annotations embedded in the file. */
+  annotationsJson: string | null;
+}
+
+/**
+ * Reads a PDF for the editor in one call: the bytes to display (without
+ * PDFKit's own overlays if `clean`) and the embedded editable annotations.
+ * With a password the bytes are decrypted.
+ */
+export async function openDocument(path: string, password: string | null = null): Promise<OpenedDocument> {
+  const { meta, blobs } = unpackFrame<OpenDocumentMeta>(await invokeBytes("open_document", { path, password }));
+  return {
+    ...meta,
+    pdf: blobs[0],
+    annotationsJson: meta.has_annotations ? new TextDecoder().decode(blobs[1]) : null,
+  };
+}
 
 export type CompressLevel = "lossless" | "balanced" | "maximum";
 
@@ -107,10 +137,8 @@ export const encryptPdf = (
 export const decryptPdf = (input: string, output: string, password: string) =>
   invoke<OpResult>("decrypt_pdf", { input, output, password });
 
-export const decryptPdfToBytes = async (input: string, password: string): Promise<Uint8Array> => {
-  const bytes = await invoke<number[] | Uint8Array>("decrypt_pdf_to_bytes", { input, password });
-  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-};
+export const decryptPdfToBytes = (input: string, password: string): Promise<Uint8Array> =>
+  invokeBytes("decrypt_pdf_to_bytes", { input, password });
 
 export interface SignatureInfo {
   field_name: string;
@@ -122,8 +150,20 @@ export interface SignatureInfo {
   location: string | null;
   sub_filter: string;
   is_pades: boolean;
+  /** Structure only, never proof of authenticity: use `status`. */
   byte_range_valid: boolean;
   covers_whole_document: boolean;
+  status: "valid" | "tampered" | "invalid" | "unverifiable";
+  chain_status:
+    | "trusted"
+    | "untrusted_root"
+    | "incomplete_chain"
+    | "expired"
+    | "wrong_usage"
+    | "untrusted"
+    | "not_checked";
+  status_detail: string | null;
+  weak_digest: boolean;
 }
 
 export interface SignatureVerificationResult {
@@ -193,41 +233,36 @@ export const removeWatermark = (
 
 export const removeWatermarkBytes = (
   input?: string | null,
-  pdfBytes?: number[] | Uint8Array | null,
+  pdfBytes?: Bytes | null,
   targetText?: string | null,
   zones?: WatermarkZones | null
-) =>
-  invoke<number[]>("remove_watermark_bytes", {
-    input: input ?? null,
-    pdfBytes: pdfBytes ? Array.from(pdfBytes) : null,
-    targetText: targetText ?? null,
-    zones: zones ?? null,
-  }).then((res) => new Uint8Array(res));
+): Promise<Uint8Array> =>
+  invokeFrame<ArrayBuffer>(
+    "remove_watermark_bytes",
+    { input: input ?? null, target_text: targetText ?? null, zones: zones ?? null },
+    pdfBytes ? [pdfBytes] : []
+  ).then(toBytes);
 
 /**
  * Unified Watermark Service: Single Source of Truth for removing watermarks.
- * Removes watermarks in-memory via the Rust engine and returns pristine, detached-safe Uint8Array bytes.
+ * Removes watermarks in-memory via the Rust engine; the returned bytes are not shared with anyone.
  */
-export async function cleanWatermarkBytes(
+export function cleanWatermarkBytes(
   inputPath: string,
   existingBytes?: Uint8Array | null,
   targetText?: string | null,
   zones?: WatermarkZones | null
 ): Promise<Uint8Array> {
-  const result = await removeWatermarkBytes(
+  return removeWatermarkBytes(
     existingBytes ? null : inputPath,
     existingBytes ?? null,
     targetText ?? null,
     zones ?? null
   );
-  return new Uint8Array(result);
 }
 
-export const writePdfBytes = (path: string, data: number[] | Uint8Array) =>
-  invoke<OpResult>("write_pdf_bytes", {
-    path,
-    data: data instanceof Uint8Array ? Array.from(data) : data,
-  });
+export const writePdfBytes = (path: string, data: Bytes) =>
+  invokeFrame<OpResult>("write_pdf_bytes", { path }, [data]);
 
 export const addPageNumbers = (input: string, output: string, fontSize: number, margin: number) =>
   invoke<OpResult>("add_page_numbers", { input, output, fontSize, margin });
@@ -235,8 +270,13 @@ export const addPageNumbers = (input: string, output: string, fontSize: number, 
 export const listFormFields = (input: string) =>
   invoke<FormField[]>("list_form_fields", { input });
 
-export const fillForm = (input: string, output: string, values: Record<string, string>) =>
-  invoke<OpResult>("fill_form", { input, output, values });
+/** Fills form fields in memory. `document` replaces the file at `input`. */
+export const fillFormBytes = (
+  input: string,
+  values: Record<string, string>,
+  document?: Bytes | null
+): Promise<Uint8Array> =>
+  invokeFrame<ArrayBuffer>("fill_form_bytes", { input, values }, document ? [document] : []).then(toBytes);
 
 export const stampImage = (
   input: string,
@@ -249,36 +289,49 @@ export const stampImage = (
   height: number,
 ) => invoke<OpResult>("stamp_image", { input, output, page, imagePath, x, y, width, height });
 
-export interface PageOverlayPayload {
-  page: number;
-  png_data: number[] | Uint8Array;
-  replace_page_content?: boolean;
-  bbox?: [number, number, number, number] | null;
+/** Mirrors `OverlayText` in src-tauri/src/commands/annotate.rs */
+export interface OverlayTextPayload {
+  /** May contain line breaks. */
+  text: string;
+  /** Top left corner of the text box in points, measured from the top left of the page. */
+  x: number;
+  y: number;
+  font_size: number;
+  /** `#rrggbb` */
+  color: string;
+  opacity?: number;
+  /** Line spacing as a multiple of `font_size`. */
+  line_height?: number;
 }
 
+/** Mirrors `PageOverlay` in src-tauri/src/commands/annotate.rs */
+export interface PageOverlayPayload {
+  page: number;
+  /** Empty when the overlay only has `texts`. */
+  png_data: Bytes;
+  replace_page_content?: boolean;
+  bbox?: [number, number, number, number] | null;
+  /** Written as real, searchable text on top of the picture. */
+  texts?: OverlayTextPayload[];
+}
 
 export const stampPageOverlays = (
   input: string,
   output: string,
   overlays: PageOverlayPayload[],
   editorData?: string,
-  inputBytes?: number[] | Uint8Array | null,
+  inputBytes?: Bytes | null,
 ) =>
-  invoke<OpResult>("stamp_page_overlays", {
-    input,
-    output,
-    overlays,
-    editorData: editorData ?? null,
-    inputBytes: inputBytes ? (inputBytes instanceof Uint8Array ? Array.from(inputBytes) : inputBytes) : null,
-  });
-
-export interface EditorLoadResult {
-  annotations_json?: string | null;
-  clean_pdf_bytes?: number[] | null;
-}
-
-export const loadEditorDocument = (path: string) =>
-  invoke<EditorLoadResult>("load_editor_document", { path });
+  invokeFrame<OpResult>(
+    "stamp_page_overlays",
+    {
+      input,
+      output,
+      editor_data: editorData ?? null,
+      overlays: overlays.map(({ png_data, ...overlay }) => overlay),
+    },
+    [...overlays.map((overlay) => overlay.png_data), ...(inputBytes ? [inputBytes] : [])]
+  );
 
 // --- Printer API ---
 export interface PrinterInfo {
@@ -298,15 +351,67 @@ export interface MarginsMm {
   bottom: number;
 }
 
-export interface DirectPrintPayload {
+export interface PrintOptions {
   printer_name: string;
   doc_title: string;
-  page_pngs: number[][];
   copies: number;
   collate: boolean;
-  orientation: string;
+  orientation: "auto" | "portrait" | "landscape";
   margins: MarginsMm;
   grayscale: boolean;
+  sizing: "fit" | "actual" | "shrink" | "custom";
+  /** Percent of the real page size, used when `sizing` is "custom". */
+  custom_scale: number;
+  pages_per_sheet: 1 | 2 | 4 | 6;
+  page_order: "horizontal" | "vertical";
+  page_borders: boolean;
+}
+
+/** Annotations of one page as a transparent PNG covering the whole page. */
+export interface PrintOverlay {
+  page: number;
+  png: Bytes;
+}
+
+export interface PrintDocumentJob {
+  options: PrintOptions;
+  source_path: string;
+  /** In-memory PDF (decrypted or edited but unsaved); replaces `source_path`. */
+  source_bytes: Bytes | null;
+  /** 1-based page numbers in print order. */
+  pages: number[];
+  overlays: PrintOverlay[];
+  marks_only: boolean;
+}
+
+/** A page rasterised by pdf.js, for the fallback path. */
+export interface PrintRasterPage {
+  png: Bytes;
+  width_pt: number;
+  height_pt: number;
+}
+
+export type PrintRequest =
+  | { document: PrintDocumentJob }
+  | { begin: { options: PrintOptions; pages: number[] } }
+  | { sheet: { session: number; pages: PrintRasterPage[] } }
+  | { end: { session: number } }
+  | { abort: { session: number } };
+
+export interface PrintResponse {
+  /** Set when Windows cannot render the PDF; print through a session instead. */
+  fallback_reason: string | null;
+  /** The renderer failed halfway: the first sheets may already be on paper. */
+  job_cancelled: boolean;
+  session: number | null;
+  /** Pages of every sheet to send in order, copies already expanded. */
+  sheets: number[][];
+}
+
+/** Payload of the "print-progress" event, counted in sheets. */
+export interface PrintProgress {
+  done: number;
+  total: number;
 }
 
 export const getSystemPrinters = () =>
@@ -315,10 +420,29 @@ export const getSystemPrinters = () =>
 export const openPrinterProperties = (printerName: string) =>
   invoke<boolean>("open_printer_properties", { printerName });
 
-export const directPrintPages = (payload: DirectPrintPayload) =>
-  invoke<void>("direct_print_pages", { payload });
+/** Moves the pictures and the document out of the metadata into blobs. */
+export function directPrintPages(payload: PrintRequest): Promise<PrintResponse> {
+  let meta: unknown = payload;
+  let blobs: Bytes[] = [];
+  if ("document" in payload) {
+    const { source_bytes, overlays, ...job } = payload.document;
+    meta = { document: { ...job, overlays: overlays.map(({ page }) => ({ page })) } };
+    blobs = [...overlays.map((overlay) => overlay.png), ...(source_bytes ? [source_bytes] : [])];
+  } else if ("sheet" in payload) {
+    const { session, pages } = payload.sheet;
+    meta = { sheet: { session, pages: pages.map(({ png, ...size }) => size) } };
+    blobs = pages.map((page) => page.png);
+  }
+  return invokeFrame<PrintResponse>("direct_print_pages", meta, blobs);
+}
 
 // --- Helpers ---
+/** True if an error of pdf.js or of the core means that a password is missing or wrong. */
+export function isPasswordError(error: any): boolean {
+  const text = String(error || "").toLowerCase();
+  return error?.name === "PasswordException" || ["password", "encrypted", "parola"].some((word) => text.includes(word));
+}
+
 export const fmtSize = (bytes: number) =>
   bytes > 1_048_576 ? `${(bytes / 1_048_576).toFixed(1)} MB` : `${Math.max(1, bytes / 1024).toFixed(0)} KB`;
 
@@ -537,8 +661,8 @@ export interface ComparisonResult {
 export interface RasterCompareRequest {
   left_page: number;
   right_page: number;
-  left_png: number[];
-  right_png: number[];
+  left_png: Bytes;
+  right_png: Bytes;
   left_dims_pt: [number, number];
   right_dims_pt: [number, number];
   tolerance: number;
@@ -555,7 +679,7 @@ export interface RasterCompareResult {
   geometry_compatible: boolean;
   geometry_warning: string | null;
   regions_pt: BoundingBox[];
-  heatmap_png: number[] | null;
+  heatmap_png: Uint8Array | null;
 }
 
 export const comparePdfs = (
@@ -573,8 +697,13 @@ export const comparePdfs = (
     rightEnriched: rightEnriched ?? null,
   });
 
-export const comparePageRasters = (request: RasterCompareRequest) =>
-  invoke<RasterCompareResult>("compare_page_rasters", { request });
+export async function comparePageRasters(request: RasterCompareRequest): Promise<RasterCompareResult> {
+  const { left_png, right_png, ...meta } = request;
+  const { meta: result, blobs } = unpackFrame<RasterCompareResult>(
+    await invokeFrame<ArrayBuffer>("compare_page_rasters", meta, [left_png, right_png]),
+  );
+  return { ...result, heatmap_png: blobs[0] ?? null };
+}
 
 export const cancelComparison = () =>
   invoke<void>("cancel_comparison");

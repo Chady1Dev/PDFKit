@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Stamp } from "@lucide/svelte";
+  import { t } from "../../i18n";
 
   export let isRemovingWatermark = false;
   export let onConfirm: () => void;
@@ -13,13 +14,13 @@
         <Stamp size={20} />
       </div>
       <div>
-        <h3 class="text-base font-bold text-zinc-900 dark:text-zinc-100">Filigranı Kaldır</h3>
-        <p class="text-xs text-zinc-500 dark:text-zinc-400">Belgedeki tüm filigranları ve damgaları temizler.</p>
+        <h3 class="text-base font-bold text-zinc-900 dark:text-zinc-100">{$t("Filigranı Kaldır")}</h3>
+        <p class="text-xs text-zinc-500 dark:text-zinc-400">{$t("Belgedeki tüm filigranları ve damgaları temizler.")}</p>
       </div>
     </div>
 
     <p class="mb-6 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
-      Bu işlem belgedeki tüm çapraz filigranları, damgaları ve şeffaf işaretleri otomatik olarak temizler. Devam etmek istiyor musunuz?
+      {$t("Bu işlem belgedeki tüm çapraz filigranları, damgaları ve şeffaf işaretleri otomatik olarak temizler. Devam etmek istiyor musunuz?")}
     </p>
 
     <div class="flex items-center justify-end gap-2.5">
@@ -29,7 +30,7 @@
         disabled={isRemovingWatermark}
         on:click={onCancel}
       >
-        Vazgeç
+        {$t("Vazgeç")}
       </button>
       <button
         type="button"
@@ -38,7 +39,7 @@
         on:click={onConfirm}
       >
         <Stamp size={14} />
-        {isRemovingWatermark ? "Temizleniyor..." : "Filigranı Kaldır"}
+        {isRemovingWatermark ? $t("Temizleniyor...") : $t("Filigranı Kaldır")}
       </button>
     </div>
   </div>

@@ -225,7 +225,7 @@ pub fn generate_xlsx(
     zip.start_file("xl/worksheets/sheet1.xml", options)?;
     zip.write_all(worksheet.as_bytes())?;
 
-    zip.finish().map_err(|e| PdfError::Custom(format!("ZIP finish error: {}", e)))?;
+    zip.finish().map_err(|e| PdfError::Custom(format!("Office dosyası oluşturulamadı: {}", e)))?;
     Ok(())
 }
 

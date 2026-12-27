@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { t } from "../i18n";
 
   export let page: number;
   export let pageCount: number;
@@ -32,7 +33,7 @@
   <div class="relative overflow-hidden rounded-lg border border-zinc-200 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 flex items-center justify-center">
     {#if loading}
       <div class="flex h-[260px] w-[180px] animate-pulse items-center justify-center text-xs text-zinc-400">
-        Yükleniyor...
+        {$t("Yükleniyor...")}
       </div>
     {/if}
     <canvas bind:this={canvas} class="max-h-[280px] max-w-full rounded shadow-inner {loading ? 'hidden' : 'block'}"></canvas>
@@ -72,6 +73,6 @@
   </div>
 
   <span class="mt-2 text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-    Sayfa {page} / {pageCount}
+    {$t("Sayfa {page} / {total}", { page, total: pageCount })}
   </span>
 </div>

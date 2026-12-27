@@ -2,6 +2,7 @@
   import { onDestroy } from "svelte";
   import { readFile } from "@tauri-apps/plugin-fs";
   import { Image as ImageIcon, Loader2 } from "@lucide/svelte";
+  import { t } from "../i18n";
 
   export let path: string;
   export let alt: string = "";
@@ -34,7 +35,7 @@
       currentObjectUrl = URL.createObjectURL(blob);
       src = currentObjectUrl;
     } catch (e) {
-      console.error("Görsel yüklenemedi:", p, e);
+      console.error("Görsel yüklenemedi:", p, e); // i18n-ignore
       error = true;
     } finally {
       loading = false;
@@ -58,7 +59,7 @@
 {:else if loading}
   <div class="flex flex-col items-center justify-center gap-1.5 text-zinc-400">
     <Loader2 size={18} class="animate-spin text-indigo-500" />
-    <span class="text-[10px]">Yükleniyor...</span>
+    <span class="text-[10px]">{$t("Yükleniyor...")}</span>
   </div>
 {:else}
   <div class="flex flex-col items-center justify-center gap-1 text-zinc-400 p-2 text-center">

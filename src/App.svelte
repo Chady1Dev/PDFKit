@@ -1,17 +1,18 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, type Component } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { currentView, theme, pendingFiles, isCommandPaletteOpen, type ViewId } from "./lib/stores";
   import { openPdfDocument, hasAnyUnsavedChanges } from "./lib/docStore";
+  import { locale, msg, t, type Locale } from "./lib/i18n";
   import ConfirmModal from "./lib/components/ConfirmModal.svelte";
   import PasswordModal from "./lib/components/PasswordModal.svelte";
   import CommandPalette from "./lib/components/CommandPalette.svelte";
   import {
     LayoutGrid, FilePlus2, Scissors, RotateCw, Layers, FileArchive,
-    Image, Lock, Stamp, Sun, Moon, PenLine, History, Info, GitCompare, Zap,
+    Image, Lock, Stamp, Sun, Moon, PenLine, History, Info, GitCompare, Zap, ScanText,
   } from "@lucide/svelte";
   import Toast from "./lib/components/Toast.svelte";
   import Dashboard from "./lib/views/Dashboard.svelte";
@@ -22,6 +23,7 @@
   import OrganizeView from "./lib/views/OrganizeView.svelte";
   import CompressView from "./lib/views/CompressView.svelte";
   import ImagesView from "./lib/views/ImagesView.svelte";
+  import OcrView from "./lib/views/OcrView.svelte";
   import SecurityView from "./lib/views/SecurityView.svelte";
   import AnnotateView from "./lib/views/AnnotateView.svelte";
   import CompareView from "./lib/views/CompareView.svelte";
@@ -166,7 +168,16 @@
     }
   }
 
+  /** Keys that open the webview's own search bar, print dialog or caret browsing. */
+  function isBrowserShortcut(e: KeyboardEvent): boolean {
+    if (e.key === "F3" || e.key === "F7") return true;
+    return (e.ctrlKey || e.metaKey) && ["f", "g", "p"].includes(e.key.toLowerCase());
+  }
+
   function handleGlobalKeyDown(e: KeyboardEvent) {
+    // The page sees the key anyway: the editor has its own search and print.
+    if (isBrowserShortcut(e)) e.preventDefault();
+
     if (e.key === "F5" || ((e.ctrlKey || e.metaKey) && (e.key === "r" || e.key === "R"))) {
       e.preventDefault();
       return;
@@ -188,7 +199,7 @@
     }
   }
 
-  const views: Record<Exclude<ViewId, "dashboard">, typeof Dashboard> = {
+  const views: Record<Exclude<ViewId, "dashboard">, Component<any>> = {
     editor: EditorView,
     merge: MergeView,
     split: SplitView,
@@ -196,6 +207,7 @@
     organize: OrganizeView,
     compress: CompressView,
     images: ImagesView,
+    ocr: OcrView,
     security: SecurityView,
     annotate: AnnotateView,
     compare: CompareView,
@@ -204,41 +216,47 @@
 
   const nav: { group: string; items: { id: ViewId; label: string; icon: typeof FilePlus2 }[] }[] = [
     {
-      group: "Editör",
+      group: msg("Editör"),
       items: [
-        { id: "editor", label: "PDF Düzenle", icon: PenLine },
-        { id: "compare", label: "PDF Karşılaştır", icon: GitCompare },
+        { id: "editor", label: msg("PDF Düzenle"), icon: PenLine },
+        { id: "compare", label: msg("PDF Karşılaştır"), icon: GitCompare },
       ],
     },
     {
-      group: "Temel",
+      group: msg("Temel"),
       items: [
-        { id: "merge", label: "Birleştir", icon: FilePlus2 },
-        { id: "split", label: "Ayır", icon: Scissors },
-        { id: "organize", label: "Organize Et", icon: RotateCw },
-        { id: "compress", label: "Sıkıştır", icon: FileArchive },
-        { id: "images", label: "Dönüştür", icon: Image },
-        { id: "activity", label: "Son Değişiklikler", icon: History },
+        { id: "merge", label: msg("Birleştir"), icon: FilePlus2 },
+        { id: "split", label: msg("Ayır"), icon: Scissors },
+        { id: "organize", label: msg("Organize Et"), icon: RotateCw },
+        { id: "compress", label: msg("Sıkıştır"), icon: FileArchive },
+        { id: "images", label: msg("Dönüştür"), icon: Image },
+        { id: "ocr", label: msg("Metin Tanıma (OCR)"), icon: ScanText },
+        { id: "activity", label: msg("Son Değişiklikler"), icon: History },
       ],
     },
     {
-      group: "Gelişmiş",
+      group: msg("Gelişmiş"),
       items: [
-        { id: "security", label: "Şifrele", icon: Lock },
-        { id: "annotate", label: "Filigran & Numara", icon: Stamp },
+        { id: "security", label: msg("Şifrele"), icon: Lock },
+        { id: "annotate", label: msg("Filigran & Numara"), icon: Stamp },
       ],
     },
   ];
+
+  const languages: { id: Locale; name: string }[] = [
+    { id: "tr", name: "Türkçe" }, // i18n-ignore
+    { id: "en", name: "English" },
+  ];
 </script>
 
-<svelte:window on:keydown={handleGlobalKeyDown} />
+<svelte:window on:keydown|capture={handleGlobalKeyDown} />
 
 <div class="flex h-full bg-zinc-100 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
   <nav class="relative z-20 flex w-56 shrink-0 flex-col border-r border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
     <button
       class="group flex items-center gap-2.5 px-4 py-4 text-left select-none transition-colors"
       on:click={() => currentView.set("dashboard")}
-      title="Ana Ekrana Dön"
+      title={$t("Ana Ekrana Dön")}
     >
       <img
         src={$theme === "dark" ? "/brand-logo-dark.png" : "/brand-logo.png"}
@@ -256,11 +274,11 @@
         type="button"
         on:click={() => isCommandPaletteOpen.set(true)}
         class="flex w-full items-center justify-between gap-2 rounded-xl border border-zinc-200/90 bg-zinc-50/90 px-2.5 py-1.5 text-xs text-zinc-500 shadow-2xs transition-all hover:border-indigo-400 hover:bg-white hover:text-indigo-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400 dark:hover:border-indigo-500/70 dark:hover:bg-zinc-800 dark:hover:text-indigo-300"
-        title="Hızlı İşlem & Araç Başlatıcıyı Aç (Ctrl+K)"
+        title={$t("Hızlı İşlem & Araç Başlatıcıyı Aç (Ctrl+K)")}
       >
         <span class="flex items-center gap-1.5 font-medium truncate">
           <Zap size={13} class="text-indigo-500 shrink-0" />
-          <span>Hızlı İşlem</span>
+          <span>{$t("Hızlı İşlem")}</span>
         </span>
         <kbd class="rounded border border-zinc-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400">
           Ctrl+K
@@ -271,7 +289,7 @@
     <div class="flex-1 overflow-y-auto px-3 pb-3">
       {#each nav as section}
         <p class="mb-1 mt-4 px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
-          {section.group}
+          {$t(section.group)}
         </p>
         {#each section.items as item}
           <button
@@ -285,7 +303,7 @@
             on:click={() => currentView.set(item.id)}
           >
             <svelte:component this={item.icon} size={15} class="shrink-0" />
-            <span class="truncate">{item.label}</span>
+            <span class="truncate">{$t(item.label)}</span>
           </button>
         {/each}
       {/each}
@@ -293,17 +311,39 @@
 
     <div class="m-3 flex items-center gap-1.5">
       <button
-        class="flex flex-1 items-center gap-2 rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800 transition-colors"
+        class="flex h-[30px] min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-200 px-2 text-xs text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800 transition-colors"
         on:click={theme.toggle}
       >
-        {#if $theme === "dark"}<Sun size={15} /> Açık Mod{:else}<Moon size={15} /> Koyu Mod{/if}
+        {#if $theme === "dark"}<Sun size={14} class="shrink-0" /> {$t("Açık Mod")}{:else}<Moon size={14} class="shrink-0" /> {$t("Koyu Mod")}{/if}
       </button>
+
+      <div
+        role="group"
+        aria-label={$t("Uygulama dili")}
+        class="flex shrink-0 rounded-lg border border-zinc-200 p-0.5 dark:border-zinc-700"
+      >
+        {#each languages as language}
+          <button
+            type="button"
+            lang={language.id}
+            title={language.name}
+            aria-pressed={$locale === language.id}
+            class="rounded-md px-1.5 py-1.5 text-[11px] font-semibold leading-none transition-colors
+              {$locale === language.id
+                ? 'bg-indigo-600 text-white'
+                : 'text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800'}"
+            on:click={() => locale.set(language.id)}
+          >
+            {language.id.toUpperCase()}
+          </button>
+        {/each}
+      </div>
 
       <div class="relative group">
         <button
           type="button"
           class="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:text-zinc-600 hover:bg-zinc-100 dark:text-zinc-500 dark:hover:text-zinc-300 dark:hover:bg-zinc-800 transition-colors"
-          aria-label="Telif Hakkı & Bilgi"
+          aria-label={$t("Telif Hakkı & Bilgi")}
         >
           <Info size={13} />
         </button>
@@ -331,10 +371,10 @@
 
 {#if showExitModal}
   <ConfirmModal
-    title="Uygulamadan Çıkmak İstiyor musunuz?"
-    message="Açık belgelerinizde kaydedilmemiş düzenlemeler var. Kaydetmeden çıkarsanız bu değişiklikler kaybolacaktır."
-    confirmLabel="Kaydetmeden Çık"
-    cancelLabel="Vazgeç"
+    title={$t("Uygulamadan Çıkmak İstiyor musunuz?")}
+    message={$t("Açık belgelerinizde kaydedilmemiş düzenlemeler var. Kaydetmeden çıkarsanız bu değişiklikler kaybolacaktır.")}
+    confirmLabel={$t("Kaydetmeden Çık")}
+    cancelLabel={$t("Vazgeç")}
     onConfirm={forceExitApp}
     onCancel={() => (showExitModal = false)}
   />

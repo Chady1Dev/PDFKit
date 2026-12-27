@@ -6,7 +6,6 @@
     ChevronDown,
     FileText,
     ShieldCheck,
-    ShieldAlert,
     Sparkles,
     AlertTriangle,
     CheckCircle2,
@@ -17,6 +16,7 @@
   import ToolHeader from "../components/ToolHeader.svelte";
   import ActionButton from "../components/ActionButton.svelte";
   import SignatureBadgeModal from "../components/SignatureBadgeModal.svelte";
+  import { overallTone, toneClass, toneHoverClass, toneIcon, toneLabel } from "../signatureStatus";
   import {
     encryptPdf,
     decryptPdf,
@@ -24,12 +24,14 @@
     verifyPdfSignatures,
     sanitizePdf,
     baseName,
+    isPasswordError,
     type PdfMetadataReport,
     type SignatureVerificationResult,
   } from "../api";
   import { pushToast, pendingFiles } from "../stores";
   import { logActivity } from "../activityStore";
   import { unlockPdfWithPrompt } from "../passwordPromptStore";
+  import { errorText, msg, t, tr } from "../i18n";
 
   $: if ($pendingFiles && $pendingFiles.targetView === "security") {
     const pdfs = $pendingFiles.paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
@@ -81,13 +83,12 @@
         signatureReport = sigRes;
       }
     } catch (e) {
-      const msg = String(e || "").toLowerCase();
-      if (msg.includes("password") || msg.includes("encrypted")) {
+      if (isPasswordError(e)) {
         if (input === path) {
           inspectionEncrypted = true;
         }
-      } else {
-        console.warn("Security inspection warning:", e);
+      } else if (input === path) {
+        pushToast(tr("Belge analiz edilemedi: {error}", { error: errorText(e) }), "error");
       }
     } finally {
       if (input === path) {
@@ -106,16 +107,16 @@
 
   async function run(targetMode: "encrypt" | "decrypt" | "sanitize" = mode) {
     if (!input) {
-      pushToast("Lütfen önce bir PDF dosyası seçin.", "warning");
+      pushToast(tr("Lütfen önce bir PDF dosyası seçin."), "warning");
       return;
     }
 
     const suffix =
       targetMode === "encrypt"
-        ? "_sifreli.pdf"
+        ? tr("_sifreli.pdf")
         : targetMode === "decrypt"
-        ? "_sifresiz.pdf"
-        : "_temiz.pdf";
+        ? tr("_sifresiz.pdf")
+        : tr("_temiz.pdf");
 
     const defaultName = baseName(input).replace(/\.pdf$/i, "") + suffix;
     const output = await save({
@@ -141,10 +142,10 @@
           },
           algorithm,
         );
-        logActivity([baseName(input)], "Şifrelendi", output);
+        logActivity([baseName(input)], msg("Şifrelendi"), output);
       } else if (targetMode === "decrypt") {
         result = await decryptPdf(input, output, userPassword);
-        logActivity([baseName(input)], "Şifre Kaldırıldı", output);
+        logActivity([baseName(input)], msg("Şifre Kaldırıldı"), output);
       } else {
         result = await sanitizePdf(
           input,
@@ -153,23 +154,33 @@
           removeAnnotations,
           flattenForms,
         );
-        logActivity([baseName(input)], "Metadata & Gizli İzler Temizlendi", output);
+        logActivity([baseName(input)], msg("Metadata & Gizli İzler Temizlendi"), output);
       }
 
-      pushToast(`Kaydedildi: ${baseName(result.outputs[0])}`, "success", {
-        label: "Klasöre Git",
+      pushToast(tr("Kaydedildi: {name}", { name: baseName(result.outputs[0]) }), "success", {
+        label: tr("Klasöre Git"),
         path: output,
       });
     } catch (e) {
-      pushToast(`Hata: ${e}`, "error");
+      pushToast(tr("Hata: {error}", { error: errorText(e) }), "error");
     } finally {
       busy = false;
     }
   }
 
-  $: sigIntact =
-    signatureReport?.signatures?.length &&
-    signatureReport.signatures.every((s) => s.byte_range_valid && s.covers_whole_document);
+  /** Field labels of `metadata_label_tr` in security.rs; other names come from the document. */
+  const METADATA_LABELS: string[] = [
+    msg("Başlık"),
+    msg("Yazar"),
+    msg("Konu"),
+    msg("Anahtar Kelimeler"),
+    msg("Oluşturan Uygulama"),
+    msg("PDF Üreticisi"),
+    msg("Oluşturma Tarihi"),
+    msg("Son Değiştirme Tarihi"),
+  ];
+
+  $: sigTone = overallTone(signatureReport?.signatures ?? []);
 
   $: totalLeakItems = metadataReport
     ? metadataReport.info_fields.length +
@@ -180,13 +191,13 @@
 </script>
 
 <ToolHeader
-  title="Güvenlik, E-İmza & Gizli Veri Temizliği"
-  description="AES-256 şifreleme, PAdES E-İmza doğrulama ve KVKK/kurumsal uyumlu metadata kazıma — %100 çevrimdışı"
+  title={$t("Güvenlik, E-İmza & Gizli Veri Temizliği")}
+  description={$t("AES-256 şifreleme, PAdES E-İmza doğrulama ve KVKK/kurumsal uyumlu metadata kazıma — %100 çevrimdışı")}
 />
 
 <FileDropzone
   extensions={["pdf"]}
-  label="PDF dosyasını sürükleyin veya seçin"
+  label={$t("PDF dosyasını sürükleyin veya seçin")}
   onFiles={(p) => selectInputFile(p[0])}
 />
 
@@ -195,12 +206,12 @@
     <div class="flex flex-wrap items-center gap-2.5 min-w-0">
       <FileText size={15} class="text-indigo-600 dark:text-indigo-400 shrink-0" />
       <span class="font-medium text-zinc-700 dark:text-zinc-300 truncate">
-        Seçili Belge: <span class="font-mono text-zinc-500 dark:text-zinc-400">{baseName(input)}</span>
+        {$t("Seçili Belge:")} <span class="font-mono text-zinc-500 dark:text-zinc-400">{baseName(input)}</span>
       </span>
 
       {#if inspecting}
         <span class="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
-          Analiz ediliyor...
+          {$t("Analiz ediliyor...")}
         </span>
       {:else if inspectionEncrypted}
         <button
@@ -208,23 +219,16 @@
           class="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 border border-amber-200 hover:bg-amber-100 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900/60"
           on:click={unlockForInspection}
         >
-          <KeyRound size={12} /> Parola Korumalı (Analiz için Aç)
+          <KeyRound size={12} /> {$t("Parola Korumalı (Analiz için Aç)")}
         </button>
       {:else if signatureReport?.has_signatures}
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors
-            {sigIntact
-              ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/60 dark:text-emerald-300'
-              : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-300'}"
+          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors {toneClass[sigTone]} {toneHoverClass[sigTone]}"
           on:click={() => (showSignatureModal = true)}
         >
-          {#if sigIntact}
-            <ShieldCheck size={13} />
-          {:else}
-            <ShieldAlert size={13} />
-          {/if}
-          <span>{signatureReport.signatures.length} E-İmza Tespit Edildi · Detaylar</span>
+          <svelte:component this={toneIcon[sigTone]} size={13} />
+          <span>{$t("{n} E-İmza", { n: signatureReport.signatures.length })} · {$t(toneLabel[sigTone])} · {$t("Detaylar")}</span>
         </button>
       {/if}
     </div>
@@ -237,7 +241,7 @@
             {mode === 'encrypt' ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-700 dark:text-white' : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800'}"
           on:click={() => (mode = "encrypt")}
         >
-          Şifrele
+          {$t("Şifrele")}
         </button>
         <button
           type="button"
@@ -245,7 +249,7 @@
             {mode === 'decrypt' ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-700 dark:text-white' : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800'}"
           on:click={() => (mode = "decrypt")}
         >
-          Şifre Kaldır
+          {$t("Şifre Kaldır")}
         </button>
         <button
           type="button"
@@ -253,7 +257,7 @@
             {mode === 'sanitize' ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-700 dark:text-white' : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800'}"
           on:click={() => (mode = "sanitize")}
         >
-          İz & Metadata Temizle
+          {$t("İz & Metadata Temizle")}
         </button>
       </div>
     </div>
@@ -273,60 +277,60 @@
                 <Lock size={18} />
               </div>
               <div class="flex flex-col">
-                <h3 class="font-bold text-sm text-zinc-900 dark:text-zinc-100">Şifrele</h3>
+                <h3 class="font-bold text-sm text-zinc-900 dark:text-zinc-100">{$t("Şifrele")}</h3>
                 <span class="text-xs text-zinc-500 dark:text-zinc-400">
-                  Belgeyi parola ile koruyun ve kullanım izinlerini yönetin
+                  {$t("Belgeyi parola ile koruyun ve kullanım izinlerini yönetin")}
                 </span>
               </div>
             </div>
             <span class="flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
               <span class="h-1.5 w-1.5 rounded-full bg-indigo-600 animate-pulse"></span>
-              Aktif
+              {$t("Aktif")}
             </span>
           </div>
 
           <label class="flex flex-col gap-1 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-            Kullanıcı şifresi (belgeyi açmak için)
-            <input type="password" class={inputCls} placeholder="Açılış şifresi girin..." bind:value={userPassword} />
+            {$t("Kullanıcı şifresi (belgeyi açmak için)")}
+            <input type="password" class={inputCls} placeholder={$t("Açılış şifresi girin...")} bind:value={userPassword} />
           </label>
 
           <label class="flex flex-col gap-1 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-            Yönetici / Sahip şifresi (izinleri değiştirmek için — boş bırakılırsa açılış şifresi kullanılır)
-            <input type="password" class={inputCls} placeholder="Sahip şifresi (isteğe bağlı)..." bind:value={ownerPassword} />
+            {$t("Yönetici / Sahip şifresi (izinleri sonradan değiştirmek için)")}
+            <input type="password" class={inputCls} placeholder={$t("Sahip şifresi (isteğe bağlı)...")} bind:value={ownerPassword} />
           </label>
 
           <div class="rounded-xl border border-zinc-200 bg-zinc-50/50 p-3.5 dark:border-zinc-800 dark:bg-zinc-800/40">
-            <span class="text-xs font-bold text-zinc-800 dark:text-zinc-200 mb-2 block">Şifreleme Standardı</span>
+            <span class="text-xs font-bold text-zinc-800 dark:text-zinc-200 mb-2 block">{$t("Şifreleme Standardı")}</span>
             <div class="flex flex-col sm:flex-row gap-3">
               <label class="flex items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer">
                 <input type="radio" bind:group={algorithm} value="aes256" class="text-indigo-600" />
-                AES-256 (Önerilen, Askeri Düzey Güvenlik)
+                {$t("AES-256 (Önerilen, Askeri Düzey Güvenlik)")}
               </label>
               <label class="flex items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer">
                 <input type="radio" bind:group={algorithm} value="aes128" class="text-indigo-600" />
-                AES-128 (Geniş Uyumluluk)
+                {$t("AES-128 (Geniş Uyumluluk)")}
               </label>
             </div>
           </div>
 
           <div class="rounded-xl border border-zinc-200 bg-zinc-50/50 p-3.5 dark:border-zinc-800 dark:bg-zinc-800/40">
-            <span class="text-xs font-bold text-zinc-800 dark:text-zinc-200 mb-2.5 block">Belge İzinleri</span>
+            <span class="text-xs font-bold text-zinc-800 dark:text-zinc-200 mb-2.5 block">{$t("Belge İzinleri")}</span>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <label class="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
                 <input type="checkbox" bind:checked={allowPrint} class="rounded text-indigo-600" />
-                <span>Yazdırmaya İzin Ver</span>
+                <span>{$t("Yazdırmaya İzin Ver")}</span>
               </label>
               <label class="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
                 <input type="checkbox" bind:checked={allowCopy} class="rounded text-indigo-600" />
-                <span>Metin / Görsel Kopyalamaya İzin Ver</span>
+                <span>{$t("Metin / Görsel Kopyalamaya İzin Ver")}</span>
               </label>
               <label class="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
                 <input type="checkbox" bind:checked={allowModify} class="rounded text-indigo-600" />
-                <span>Sayfa / İçerik Değiştirmeye İzin Ver</span>
+                <span>{$t("Sayfa / İçerik Değiştirmeye İzin Ver")}</span>
               </label>
               <label class="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
                 <input type="checkbox" bind:checked={allowAnnotate} class="rounded text-indigo-600" />
-                <span>Yorum & Form Doldurmaya İzin Ver</span>
+                <span>{$t("Yorum & Form Doldurmaya İzin Ver")}</span>
               </label>
             </div>
           </div>
@@ -334,7 +338,7 @@
 
         <div class="pt-4 mt-3 border-t border-zinc-100 dark:border-zinc-800">
           <ActionButton
-            label="Şifrele ve Kaydet"
+            label={$t("Şifrele ve Kaydet")}
             {busy}
             disabled={!input || !userPassword}
             onClick={() => run("encrypt")}
@@ -350,32 +354,32 @@
                 <LockOpen size={18} />
               </div>
               <div class="flex flex-col">
-                <h3 class="font-bold text-sm text-zinc-900 dark:text-zinc-100">Şifre Kaldır</h3>
+                <h3 class="font-bold text-sm text-zinc-900 dark:text-zinc-100">{$t("Şifre Kaldır")}</h3>
                 <span class="text-xs text-zinc-500 dark:text-zinc-400">
-                  Parola korumalı PDF belgesinin şifresini kaldırın
+                  {$t("Parola korumalı PDF belgesinin şifresini kaldırın")}
                 </span>
               </div>
             </div>
             <span class="flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
               <span class="h-1.5 w-1.5 rounded-full bg-indigo-600 animate-pulse"></span>
-              Aktif
+              {$t("Aktif")}
             </span>
           </div>
 
           <label class="flex flex-col gap-1 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-            Mevcut şifre
-            <input type="password" class={inputCls} placeholder="Açılış şifresi girin..." bind:value={userPassword} />
+            {$t("Mevcut şifre")}
+            <input type="password" class={inputCls} placeholder={$t("Açılış şifresi girin...")} bind:value={userPassword} />
           </label>
 
           <div class="flex items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50/50 p-3 text-[11px] text-zinc-500 dark:border-zinc-800 dark:bg-zinc-800/40 dark:text-zinc-400">
             <ShieldCheck size={16} class="shrink-0 text-emerald-600 dark:text-emerald-400" />
-            <span>Belgenin mevcut açılış şifresini girerek parola korumasını ve kısıtlamaları tamamen kaldırabilirsiniz.</span>
+            <span>{$t("Belgenin mevcut açılış şifresini girerek parola korumasını ve kısıtlamaları tamamen kaldırabilirsiniz.")}</span>
           </div>
         </div>
 
         <div class="pt-4 mt-3 border-t border-zinc-100 dark:border-zinc-800">
           <ActionButton
-            label="Şifreyi Kaldır"
+            label={$t("Şifreyi Kaldır")}
             {busy}
             disabled={!input || !userPassword}
             onClick={() => run("decrypt")}
@@ -393,32 +397,32 @@
               </div>
               <div class="flex flex-col">
                 <h3 class="font-bold text-sm text-zinc-900 dark:text-zinc-100">
-                  İz & Metadata Temizle (Sanitize)
+                  {$t("İz & Metadata Temizle (Sanitize)")}
                 </h3>
                 <span class="text-xs text-zinc-500 dark:text-zinc-400">
-                  Yazar adı, yazılım bilgisi, XMP, gizli JavaScript ve dosya parmak izini kazır
+                  {$t("Yazar adı, yazılım bilgisi, XMP, gizli JavaScript ve dosya parmak izini kazır")}
                 </span>
               </div>
             </div>
             <span class="flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
               <span class="h-1.5 w-1.5 rounded-full bg-indigo-600 animate-pulse"></span>
-              Aktif
+              {$t("Aktif")}
             </span>
           </div>
 
           {#if !input}
             <div class="rounded-xl border border-dashed border-zinc-300 bg-zinc-50/50 p-5 text-center text-xs text-zinc-500 dark:border-zinc-700 dark:bg-zinc-800/30 dark:text-zinc-400">
-              Yukarıdan bir PDF belgesi seçtiğinizde belgedeki tüm gizli metadata verileri ve e-imza durumu otomatik olarak taranacaktır.
+              {$t("Yukarıdan bir PDF belgesi seçtiğinizde belgedeki tüm gizli metadata verileri ve e-imza durumu otomatik olarak taranacaktır.")}
             </div>
           {:else if inspectionEncrypted}
             <div class="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
-              <span>Bu belge şifreli olduğu için metadata taraması yapılamadı.</span>
+              <span>{$t("Bu belge şifreli olduğu için metadata taraması yapılamadı.")}</span>
               <button
                 type="button"
                 class="shrink-0 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
                 on:click={unlockForInspection}
               >
-                Parola Gir ve Tara
+                {$t("Parola Gir ve Tara")}
               </button>
             </div>
           {:else if metadataReport}
@@ -427,9 +431,9 @@
               <div class="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">
                 <AlertTriangle size={18} class="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
                 <div class="space-y-1">
-                  <p class="font-bold">Bu belgede E-İmza / Mali Mühür tespit edildi!</p>
+                  <p class="font-bold">{$t("Bu belgede E-İmza / Mali Mühür tespit edildi!")}</p>
                   <p class="text-[11px] leading-relaxed">
-                    Metadata ve gizli veri temizliği yapısal değişiklik ürettiği için, yeni oluşturulacak çıktı dosyasında mevcut kriptografik e-imza <strong>geçersiz hale gelir</strong>. Orijinal dosyanıza dokunulmaz.
+                    {$t("Metadata ve gizli veri temizliği yapısal değişiklik ürettiği için, yeni oluşturulacak çıktı dosyasında mevcut kriptografik e-imza")} <strong>{$t("geçersiz hale gelir")}</strong>. {$t("Orijinal dosyanıza dokunulmaz.")}
                   </p>
                   {#if signatureReport?.has_signatures}
                     <button
@@ -437,7 +441,7 @@
                       class="mt-1 inline-flex items-center gap-1 font-semibold underline hover:no-underline"
                       on:click={() => (showSignatureModal = true)}
                     >
-                      <FileSignature size={13} /> İmza ve Sertifika Detaylarını İncele
+                      <FileSignature size={13} /> {$t("İmza ve Sertifika Detaylarını İncele")}
                     </button>
                   {/if}
                 </div>
@@ -450,25 +454,25 @@
                 <div class="text-base font-bold text-indigo-600 dark:text-indigo-400">
                   {metadataReport.info_fields.length}
                 </div>
-                <div class="text-[10px] text-zinc-500">Belge Alanı (Info)</div>
+                <div class="text-[10px] text-zinc-500">{$t("Belge Alanı (Info)")}</div>
               </div>
               <div class="rounded-xl border border-zinc-200 bg-zinc-50/70 p-2.5 dark:border-zinc-800 dark:bg-zinc-800/40">
                 <div class="text-base font-bold {metadataReport.has_xmp_metadata ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}">
-                  {metadataReport.has_xmp_metadata ? "Var" : "Temiz"}
+                  {metadataReport.has_xmp_metadata ? $t("Var") : $t("Temiz")}
                 </div>
-                <div class="text-[10px] text-zinc-500">XMP Katmanı</div>
+                <div class="text-[10px] text-zinc-500">{$t("XMP Katmanı")}</div>
               </div>
               <div class="rounded-xl border border-zinc-200 bg-zinc-50/70 p-2.5 dark:border-zinc-800 dark:bg-zinc-800/40">
                 <div class="text-base font-bold {metadataReport.has_javascript ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}">
-                  {metadataReport.has_javascript ? "Tespit" : "Yok"}
+                  {metadataReport.has_javascript ? $t("Tespit") : $t("Yok")}
                 </div>
-                <div class="text-[10px] text-zinc-500">Gömülü Script</div>
+                <div class="text-[10px] text-zinc-500">{$t("Gömülü Script")}</div>
               </div>
               <div class="rounded-xl border border-zinc-200 bg-zinc-50/70 p-2.5 dark:border-zinc-800 dark:bg-zinc-800/40">
                 <div class="text-base font-bold text-zinc-700 dark:text-zinc-200">
                   {metadataReport.embedded_files_count} / {metadataReport.annotations_count}
                 </div>
-                <div class="text-[10px] text-zinc-500">Ek Dosya / Not</div>
+                <div class="text-[10px] text-zinc-500">{$t("Ek Dosya / Not")}</div>
               </div>
             </div>
 
@@ -476,12 +480,12 @@
             {#if metadataReport.info_fields.length > 0}
               <div class="rounded-xl border border-zinc-200 bg-zinc-50/50 p-3 dark:border-zinc-800 dark:bg-zinc-800/30">
                 <p class="mb-2 text-[11px] font-bold uppercase tracking-wider text-zinc-500">
-                  Dosya İçinde Bulunan Gizli Bilgiler
+                  {$t("Dosya İçinde Bulunan Gizli Bilgiler")}
                 </p>
                 <div class="max-h-40 space-y-1.5 overflow-y-auto pr-1 text-xs">
                   {#each metadataReport.info_fields as mf}
                     <div class="flex items-start justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 border border-zinc-100 dark:bg-zinc-900 dark:border-zinc-800">
-                      <span class="font-semibold text-zinc-600 dark:text-zinc-400 shrink-0">{mf.label}:</span>
+                      <span class="font-semibold text-zinc-600 dark:text-zinc-400 shrink-0">{METADATA_LABELS.includes(mf.label) ? $t(mf.label) : mf.label}:</span>
                       <span class="truncate font-mono text-[11px] text-zinc-800 dark:text-zinc-200" title={mf.value}>
                         {mf.value}
                       </span>
@@ -492,20 +496,20 @@
             {:else if totalLeakItems === 0}
               <div class="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs font-medium text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
                 <CheckCircle2 size={16} class="shrink-0" />
-                <span>Belgede görünür Info/XMP/Script izi bulunmadı; yine de belge kimliği (/ID) sıfırlanarak temizlenebilir.</span>
+                <span>{$t("Belgede görünür Info/XMP/Script izi bulunmadı; yine de belge kimliği (/ID) sıfırlanarak temizlenebilir.")}</span>
               </div>
             {/if}
 
             <!-- Derin Temizlik Seçenekleri -->
             <div class="rounded-xl border border-zinc-200 bg-zinc-50/50 p-3.5 dark:border-zinc-800 dark:bg-zinc-800/40 space-y-2">
-              <span class="text-xs font-bold text-zinc-800 dark:text-zinc-200 block">Ek Temizlik Seçenekleri</span>
+              <span class="text-xs font-bold text-zinc-800 dark:text-zinc-200 block">{$t("Ek Temizlik Seçenekleri")}</span>
               <label class="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
                 <input type="checkbox" bind:checked={removeAnnotations} class="rounded text-indigo-600" />
-                <span>Sayfa üzerindeki yorum, not ve işaret katmanlarını kaldır ({metadataReport.annotations_count} adet)</span>
+                <span>{$t("Sayfa üzerindeki yorum, not ve işaret katmanlarını kaldır ({count} adet)", { count: metadataReport.annotations_count })}</span>
               </label>
               <label class="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
                 <input type="checkbox" bind:checked={flattenForms} class="rounded text-indigo-600" />
-                <span>AcroForm etkileşim alanlarını ve aksiyonları devre dışı bırak ({metadataReport.form_fields_count} alan)</span>
+                <span>{$t("AcroForm etkileşim alanlarını ve aksiyonları devre dışı bırak ({n} alan)", { n: metadataReport.form_fields_count })}</span>
               </label>
             </div>
           {/if}
@@ -513,7 +517,7 @@
 
         <div class="pt-4 mt-3 border-t border-zinc-100 dark:border-zinc-800">
           <ActionButton
-            label="Gizli Verileri Kazı ve Temiz Kaydet"
+            label={$t("Gizli Verileri Kazı ve Temiz Kaydet")}
             {busy}
             disabled={!input || inspectionEncrypted}
             onClick={() => run("sanitize")}
@@ -540,15 +544,15 @@
             </div>
             <div class="flex flex-col min-w-0">
               <h3 class="font-bold text-sm text-zinc-700 dark:text-zinc-300 group-hover:text-zinc-900 dark:group-hover:text-white transition-colors">
-                Şifrele
+                {$t("Şifrele")}
               </h3>
               <span class="text-xs text-zinc-500 dark:text-zinc-400">
-                Belgeyi parola ile koruyun ve kullanım izinlerini yönetin
+                {$t("Belgeyi parola ile koruyun ve kullanım izinlerini yönetin")}
               </span>
             </div>
           </div>
           <div class="flex items-center gap-1.5 rounded-lg bg-zinc-200/70 px-3 py-1.5 text-xs font-bold text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 group-hover:bg-indigo-600 group-hover:text-white transition-all shrink-0">
-            <span>Aç</span>
+            <span>{$t("Aç")}</span>
             <ChevronDown size={14} />
           </div>
         </div>
@@ -570,15 +574,15 @@
             </div>
             <div class="flex flex-col min-w-0">
               <h3 class="font-bold text-sm text-zinc-700 dark:text-zinc-300 group-hover:text-zinc-900 dark:group-hover:text-white transition-colors">
-                Şifre Kaldır
+                {$t("Şifre Kaldır")}
               </h3>
               <span class="text-xs text-zinc-500 dark:text-zinc-400">
-                Parola korumalı PDF belgesinin şifresini kaldırın
+                {$t("Parola korumalı PDF belgesinin şifresini kaldırın")}
               </span>
             </div>
           </div>
           <div class="flex items-center gap-1.5 rounded-lg bg-zinc-200/70 px-3 py-1.5 text-xs font-bold text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 group-hover:bg-indigo-600 group-hover:text-white transition-all shrink-0">
-            <span>Aç</span>
+            <span>{$t("Aç")}</span>
             <ChevronDown size={14} />
           </div>
         </div>
@@ -600,15 +604,15 @@
             </div>
             <div class="flex flex-col min-w-0">
               <h3 class="font-bold text-sm text-zinc-700 dark:text-zinc-300 group-hover:text-zinc-900 dark:group-hover:text-white transition-colors">
-                İz & Metadata Temizle (Sanitize)
+                {$t("İz & Metadata Temizle (Sanitize)")}
               </h3>
               <span class="text-xs text-zinc-500 dark:text-zinc-400">
-                Yazar adı, program, XMP ve gizli verileri tek tıkla kazıyın
+                {$t("Yazar adı, program, XMP ve gizli verileri tek tıkla kazıyın")}
               </span>
             </div>
           </div>
           <div class="flex items-center gap-1.5 rounded-lg bg-zinc-200/70 px-3 py-1.5 text-xs font-bold text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 group-hover:bg-indigo-600 group-hover:text-white transition-all shrink-0">
-            <span>Aç</span>
+            <span>{$t("Aç")}</span>
             <ChevronDown size={14} />
           </div>
         </div>

@@ -1,7 +1,7 @@
 use crate::error::PdfError;
-use crate::pdfutil::{materialize_inherited, media_box};
+use crate::load::load_pdf;
+use crate::pagetree::{extract_pages, resolve_named_destinations, Pick};
 use crate::types::OpResult;
-use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -20,10 +20,7 @@ pub struct OrganizePage {
 /// `pages` is the exact desired output order; omitting a source page deletes
 /// it, repeating it duplicates it.
 ///
-/// Implementation: every surviving leaf page gets its inheritable attributes
-/// (Resources, MediaBox, CropBox, Rotate) materialized, is re-parented to a
-/// fresh flat Pages node, and the old page tree is pruned. This keeps the
-/// operation O(surviving pages) and frees deleted pages from memory.
+/// Deleted pages leave nothing behind in the output, see [`extract_pages`].
 #[tauri::command]
 pub async fn organize_pdf(
     input: String,
@@ -47,16 +44,13 @@ fn organize_document(
         return Err(PdfError::EmptyOutput);
     }
 
-    let mut doc = Document::load(input)?;
-    if doc.is_encrypted() {
-        return Err(PdfError::Encrypted);
-    }
+    let mut doc = load_pdf(input)?;
 
     let page_map = doc.get_pages();
     let page_count = page_map.len() as u32;
 
     // Resolve target page IDs up front (validates bounds before mutating).
-    let mut targets: Vec<(ObjectId, i64)> = Vec::with_capacity(pages.len());
+    let mut picks: Vec<Pick> = Vec::with_capacity(pages.len());
     for op in pages {
         if op.rotate_delta % 90 != 0 {
             return Err(PdfError::InvalidAngle(op.rotate_delta));
@@ -67,59 +61,19 @@ fn organize_document(
                 page: op.source_page,
                 page_count,
             })?;
-        targets.push((id, op.rotate_delta));
+        picks.push((id, op.rotate_delta));
     }
 
-    let new_pages_id = doc.new_object_id();
-    let mut kids: Vec<Object> = Vec::with_capacity(targets.len());
-
-    for (page_id, delta) in targets {
-        // Pull inherited attributes down before cutting the page off its tree.
-        materialize_inherited(&mut doc, page_id)?;
-
-        // Force a MediaBox key so flattened pages never lose their size.
-        let box_values = media_box(&doc, page_id);
-        let dict = doc.get_dictionary_mut(page_id)?;
-        dict.set(
-            "MediaBox",
-            Object::Array(box_values.iter().map(|v| Object::Real(*v as f32)).collect()),
-        );
-
-        let current = match dict.get(b"Rotate") {
-            Ok(obj) => obj.as_i64()?,
-            Err(_) => 0,
-        };
-        let next = ((current + delta) % 360 + 360) % 360;
-        if next == 0 {
-            dict.remove(b"Rotate");
-        } else {
-            dict.set("Rotate", Object::Integer(next));
-        }
-        dict.set("Parent", Object::Reference(new_pages_id));
-        kids.push(Object::Reference(page_id));
-    }
-
-    let count = kids.len() as i64;
-    let pages_dict = Dictionary::from_iter(vec![
-        ("Type", Object::Name(b"Pages".to_vec())),
-        ("Kids", Object::Array(kids)),
-        ("Count", Object::Integer(count)),
-    ]);
-    doc.objects
-        .insert(new_pages_id, Object::Dictionary(pages_dict));
-    doc.catalog_mut()?
-        .set("Pages", Object::Reference(new_pages_id));
-
-    // Old page tree + deleted pages become unreferenced and are dropped.
-    doc.prune_objects();
-    doc.compress();
-    doc.save(output)?;
+    resolve_named_destinations(&mut doc);
+    let mut organized = extract_pages(&doc, &picks)?;
+    drop(doc);
+    organized.compress();
+    organized.save(output)?;
 
     let result = OpResult {
         outputs: vec![output.to_string_lossy().into_owned()],
-        total_pages: count as u32,
+        total_pages: pages.len() as u32,
         total_size_bytes: std::fs::metadata(output)?.len(),
     };
-    drop(doc);
     Ok(result)
 }

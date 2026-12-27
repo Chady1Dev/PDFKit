@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Highlighter, Underline, Strikethrough, Copy } from "@lucide/svelte";
+  import { t } from "../../i18n";
 
   export let selectedText = "";
   export let selectedTextRect: { left: number; top: number; width: number; height: number } | null = null;
@@ -14,36 +15,36 @@
   >
     <button
       class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-amber-50 text-amber-600 dark:hover:bg-amber-950/40 font-medium transition-colors"
-      title="Seçili metni vurgula"
+      title={$t("Seçili metni vurgula")}
       on:click={() => onApplyTextAction("highlight")}
     >
       <Highlighter size={13} />
-      <span>Vurgula</span>
+      <span>{$t("Vurgula")}</span>
     </button>
     <button
       class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-rose-50 text-rose-600 dark:hover:bg-rose-950/40 font-medium transition-colors"
-      title="Seçili metnin altını çiz"
+      title={$t("Seçili metnin altını çiz")}
       on:click={() => onApplyTextAction("underline")}
     >
       <Underline size={13} />
-      <span>Altını Çiz</span>
+      <span>{$t("Altını Çiz")}</span>
     </button>
     <button
       class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 text-zinc-700 dark:hover:bg-zinc-800 dark:text-zinc-200 font-medium transition-colors"
-      title="Seçili metnin üstünü çiz"
+      title={$t("Seçili metnin üstünü çiz")}
       on:click={() => onApplyTextAction("strikethrough")}
     >
       <Strikethrough size={13} />
-      <span>Üstünü Çiz</span>
+      <span>{$t("Üstünü Çiz")}</span>
     </button>
     <div class="h-3.5 w-px bg-zinc-200 dark:bg-zinc-700"></div>
     <button
       class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 text-zinc-600 dark:hover:bg-zinc-800 dark:text-zinc-300 font-medium transition-colors"
-      title="Panoya kopyala (Ctrl+C)"
+      title={$t("Panoya kopyala (Ctrl+C)")}
       on:click={onCopySelectedText}
     >
       <Copy size={13} />
-      <span>Kopyala</span>
+      <span>{$t("Kopyala")}</span>
     </button>
   </div>
 {/if}

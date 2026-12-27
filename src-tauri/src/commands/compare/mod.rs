@@ -69,13 +69,30 @@ pub async fn compare_pdfs(
     .map_err(|e| PdfError::TaskJoin(e.to_string()))?
 }
 
+/// Compares two rendered pages.
+///
+/// Request: frame with [`RasterCompareRequest`] (without the PNG fields) and
+/// two blobs, the left and the right PNG. Response: frame with
+/// [`RasterCompareResult`] and, if there are differences, the heatmap PNG.
 #[tauri::command]
 pub async fn compare_page_rasters(
-    request: RasterCompareRequest,
-) -> Result<RasterCompareResult, PdfError> {
-    tauri::async_runtime::spawn_blocking(move || visual_diff::compare_page_pngs(&request))
-        .await
-        .map_err(|e| PdfError::TaskJoin(e.to_string()))?
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, PdfError> {
+    let frame = crate::ipc::Frame::from_request(&request)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        compare_raster_frame(&frame).map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|e| PdfError::TaskJoin(e.to_string()))?
+}
+
+fn compare_raster_frame(frame: &crate::ipc::Frame) -> Result<Vec<u8>, PdfError> {
+    let mut request: RasterCompareRequest = frame.meta()?;
+    request.left_png = frame.blob(0)?.to_vec();
+    request.right_png = frame.blob(1)?.to_vec();
+    let mut result = visual_diff::compare_page_pngs(&request)?;
+    let heatmap = result.heatmap_png.take();
+    crate::ipc::build_frame(&result, &heatmap.as_deref().into_iter().collect::<Vec<_>>())
 }
 
 #[tauri::command]
@@ -319,4 +336,55 @@ pub fn build_summary(
     s.changed_left_pages = changed_left.into_iter().collect();
     s.changed_right_pages = changed_right.into_iter().collect();
     s
+}
+
+#[cfg(test)]
+mod raster_frame_tests {
+    use super::*;
+    use crate::ipc::{build_frame, Frame};
+    use serde_json::json;
+
+    fn png(color: [u8; 4]) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(64, 64, image::Rgba(color))
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    fn meta() -> serde_json::Value {
+        json!({
+            "left_page": 1, "right_page": 2,
+            "left_dims_pt": [64.0, 64.0], "right_dims_pt": [64.0, 64.0],
+            "tolerance": 24, "ignore_antialiasing": false, "exclude_rects_pt": [],
+        })
+    }
+
+    fn compare(meta: &serde_json::Value, blobs: &[&[u8]]) -> Result<Frame, PdfError> {
+        let request = Frame::parse(build_frame(meta, blobs)?)?;
+        Frame::parse(compare_raster_frame(&request)?)
+    }
+
+    #[test]
+    fn heatmap_is_sent_as_a_blob() {
+        let (white, black) = (png([255; 4]), png([0, 0, 0, 255]));
+        let response = compare(&meta(), &[&white, &black]).unwrap();
+        let result: RasterCompareResult = response.meta().unwrap();
+        assert_eq!((result.left_page, result.right_page), (1, 2));
+        assert_eq!(result.changed_pixel_count, 64 * 64);
+        assert!(result.heatmap_png.is_none());
+        assert_eq!(response.blob_count(), 1);
+        assert!(response.blob(0).unwrap().starts_with(b"\x89PNG"));
+
+        let same = compare(&meta(), &[&white, &white]).unwrap();
+        assert_eq!(same.blob_count(), 0);
+    }
+
+    #[test]
+    fn incomplete_requests_are_errors() {
+        let white = png([255; 4]);
+        assert!(compare(&meta(), &[&white]).is_err());
+        assert!(compare(&json!({}), &[&white, &white]).is_err());
+        assert!(compare(&meta(), &[b"not a png", &white]).is_err());
+    }
 }

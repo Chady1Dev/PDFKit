@@ -3,6 +3,7 @@
   import { X, ChevronLeft, ChevronRight } from "@lucide/svelte";
   import ImageThumb from "./ImageThumb.svelte";
   import { baseName } from "../api";
+  import { t } from "../i18n";
 
   export let images: string[] = [];
   export let currentIndex: number = 0;
@@ -41,7 +42,7 @@
           class="rounded-lg bg-white/10 p-1.5 hover:bg-white/20 disabled:opacity-30 transition-colors"
           disabled={currentIndex <= 0}
           on:click={() => (currentIndex -= 1)}
-          title="Önceki Görsel"
+          title={$t("Önceki Görsel")}
         >
           <ChevronLeft size={18} />
         </button>
@@ -49,14 +50,14 @@
           class="rounded-lg bg-white/10 p-1.5 hover:bg-white/20 disabled:opacity-30 transition-colors"
           disabled={currentIndex >= images.length - 1}
           on:click={() => (currentIndex += 1)}
-          title="Sonraki Görsel"
+          title={$t("Sonraki Görsel")}
         >
           <ChevronRight size={18} />
         </button>
         <button
           class="ml-3 rounded-lg bg-white/10 p-1.5 hover:bg-red-600 transition-colors"
           on:click={onClose}
-          title="Kapat (Esc)"
+          title={$t("Kapat (Esc)")}
         >
           <X size={18} />
         </button>

@@ -7,6 +7,10 @@
 
 pub mod commands;
 mod error;
+mod fonts;
+pub mod ipc;
+mod load;
+mod pagetree;
 mod pdfutil;
 pub mod types;
 
@@ -54,6 +58,7 @@ pub fn run() {
             // Phase 1 — core
             commands::document::get_pdf_info,
             commands::document::reveal_in_explorer,
+            commands::document::open_document,
             commands::document::read_binary_file,
             commands::merge::merge_pdfs,
             commands::split::split_pdf,
@@ -66,7 +71,7 @@ pub fn run() {
             commands::security::encrypt_pdf,
             commands::security::decrypt_pdf,
             commands::security::decrypt_pdf_to_bytes,
-            commands::security::verify_pdf_signatures,
+            commands::signature::verify_pdf_signatures,
             commands::security::inspect_pdf_metadata,
             commands::security::sanitize_pdf,
             commands::annotate::add_watermark,
@@ -75,12 +80,12 @@ pub fn run() {
             commands::annotate::write_pdf_bytes,
             commands::annotate::add_page_numbers,
             commands::annotate::stamp_page_overlays,
-            commands::annotate::load_editor_document,
             commands::printer::get_system_printers,
             commands::printer::open_printer_properties,
             commands::printer::direct_print_pages,
             commands::forms::list_form_fields,
             commands::forms::fill_form,
+            commands::forms::fill_form_bytes,
             commands::forms::stamp_image,
             commands::convert_office::export_office_document,
             commands::convert_office::cancel_conversion,
@@ -88,8 +93,12 @@ pub fn run() {
             commands::convert_office::open_external_url,
             commands::convert_office::install_python_runtime,
             commands::convert_office::install_python_packages,
-            commands::ocr::ocr_image,
-            commands::ocr::add_searchable_ocr_layer,
+            commands::ocr::ocr_languages,
+            commands::ocr::ocr_start,
+            commands::ocr::ocr_recognize_page,
+            commands::ocr::ocr_save_pdf,
+            commands::ocr::ocr_save_text,
+            commands::ocr::ocr_close,
             commands::compare::compare_pdfs,
             commands::compare::compare_page_rasters,
             commands::compare::cancel_comparison,

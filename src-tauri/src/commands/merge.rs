@@ -1,18 +1,12 @@
 use crate::error::PdfError;
+use crate::load::load_pdf;
+use crate::pagetree::Joiner;
 use crate::types::OpResult;
-use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::path::{Path, PathBuf};
 
-/// Merges multiple PDFs into one, preserving each source's internal page
-/// tree (so inherited resources such as MediaBox survive the merge).
-///
-/// Strategy:
-/// 1. Create an empty target document with a fresh root `Pages` node.
-/// 2. For every source: renumber its objects above `target.max_id` to avoid
-///    ID collisions, re-parent its page-tree root to the new `Pages` node,
-///    then move its objects into the target.
-/// 3. Write a new catalog, prune unreferenced objects (old source catalogs),
-///    compress streams, save.
+/// Merges multiple PDFs into one. Every source keeps its internal page tree,
+/// so inherited attributes such as the MediaBox survive; see [`Joiner`] for
+/// what happens to bookmarks, form fields, layers and attachments.
 ///
 /// Each source `Document` is dropped at the end of its loop iteration, so
 /// peak memory stays close to "largest input + accumulated output".
@@ -32,59 +26,16 @@ fn merge_documents(inputs: &[PathBuf], output: &Path) -> Result<OpResult, PdfErr
         return Err(PdfError::NotEnoughInputs(2));
     }
 
-    let mut target = Document::with_version("1.7");
-    let root_pages_id = target.new_object_id();
-    let mut kids: Vec<Object> = Vec::new();
-    let mut total_pages: u32 = 0;
-
+    let mut joiner = Joiner::new();
     for input in inputs {
-        let mut src = Document::load(input)?;
-        if src.is_encrypted() {
-            return Err(PdfError::Encrypted);
-        }
-
-        let page_count = src.get_pages().len() as u32;
-        if page_count == 0 {
-            continue; // skip empty documents instead of failing the whole merge
-        }
-
-        // Shift all object IDs of the source above the current target maximum
-        // so the two object maps never collide.
-        src.renumber_objects_with(target.max_id + 1);
-
-        // Find the root of the source page tree and re-parent it to the
-        // target's root Pages node.
-        let src_pages_id: ObjectId = src.catalog()?.get(b"Pages")?.as_reference()?;
-        if let Object::Dictionary(pages_dict) = src.get_object_mut(src_pages_id)? {
-            pages_dict.set("Parent", Object::Reference(root_pages_id));
-        }
-
-        kids.push(Object::Reference(src_pages_id));
-        total_pages += page_count;
-        target.max_id = target.max_id.max(src.max_id);
-        target.objects.extend(src.objects);
-        // Remaining fields of `src` drop here at scope end automatically.
+        load_pdf(input).and_then(|source| joiner.append(source)).map_err(|error| error.in_file(input))?;
     }
-
+    let total_pages = joiner.page_count() as u32;
     if total_pages == 0 {
         return Err(PdfError::EmptyOutput);
     }
 
-    let pages_dict = Dictionary::from_iter(vec![
-        ("Type", Object::Name(b"Pages".to_vec())),
-        ("Kids", Object::Array(kids)),
-        ("Count", Object::Integer(i64::from(total_pages))),
-    ]);
-    target.objects.insert(root_pages_id, Object::Dictionary(pages_dict));
-
-    let catalog_id = target.add_object(Dictionary::from_iter(vec![
-        ("Type", Object::Name(b"Catalog".to_vec())),
-        ("Pages", Object::Reference(root_pages_id)),
-    ]));
-    target.trailer.set("Root", Object::Reference(catalog_id));
-
-    // Remove now-unreferenced objects (old source catalogs) and deflate streams.
-    target.prune_objects();
+    let mut target = joiner.finish();
     target.compress();
     target.save(output)?;
 
@@ -93,6 +44,5 @@ fn merge_documents(inputs: &[PathBuf], output: &Path) -> Result<OpResult, PdfErr
         total_pages,
         total_size_bytes: std::fs::metadata(output)?.len(),
     };
-    drop(target);
     Ok(result)
 }

@@ -1,0 +1,2 @@
+# Signed bytes: any line-ending conversion would break the signatures.
+*.bin binary

@@ -5,6 +5,7 @@ import type {
   DiffChangeItem,
   PageAlignment,
 } from "../api";
+import { localeTag, tr } from "../i18n";
 
 export type FilterCategory = "all" | ChangeCategory;
 
@@ -117,21 +118,24 @@ export function computeSyncedScrollTarget(
 }
 
 /**
- * Filters changes by category and optional search query.
+ * Filters changes by category and optional search query. Titles and details are searched as
+ * displayed; the documents may be in Turkish or not, so both case foldings are tried.
  */
 export function filterChanges(
   changes: DiffChangeItem[],
   category: FilterCategory,
   searchQuery = "",
+  translate: (text: string) => string = tr,
 ): DiffChangeItem[] {
-  const q = searchQuery.trim().toLocaleLowerCase("tr-TR");
+  const q = searchQuery.trim();
+  const tags = [...new Set(["tr-TR", localeTag()])];
   return changes.filter((c) => {
     if (category !== "all" && c.category !== category) {
       return false;
     }
     if (q.length > 0) {
-      const hay = `${c.title} ${c.detail} ${c.before_text ?? ""} ${c.after_text ?? ""}`.toLocaleLowerCase("tr-TR");
-      if (!hay.includes(q)) return false;
+      const hay = `${translate(c.title)} ${translate(c.detail)} ${c.before_text ?? ""} ${c.after_text ?? ""}`;
+      if (!tags.some((tag) => hay.toLocaleLowerCase(tag).includes(q.toLocaleLowerCase(tag)))) return false;
     }
     return true;
   });
@@ -292,7 +296,7 @@ export function computeCanvasVisualDiff(
   const hRel = Math.abs(lhPt - rhPt) / Math.max(lhPt, rhPt);
   const geometryCompatible = wRel <= 0.025 && hRel <= 0.025;
   const geometryWarning = !geometryCompatible
-    ? `Sayfa boyutları farklı (${Math.round(lwPt)}x${Math.round(lhPt)} pt vs ${Math.round(rwPt)}x${Math.round(rhPt)} pt); ortak kesişim alanı karşılaştırıldı.`
+    ? `Sayfa boyutları farklı (${Math.round(lwPt)}x${Math.round(lhPt)} pt vs ${Math.round(rwPt)}x${Math.round(rhPt)} pt); ortak kesişim alanı karşılaştırıldı.` // i18n-ignore: not shown anywhere
     : null;
 
   const cmpW = Math.min(wl, wr);

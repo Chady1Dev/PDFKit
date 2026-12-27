@@ -288,7 +288,7 @@ pub fn generate_docx(
     zip.start_file("word/document.xml", options)?;
     zip.write_all(document_xml.as_bytes())?;
 
-    zip.finish().map_err(|e| PdfError::Custom(format!("ZIP finish error: {}", e)))?;
+    zip.finish().map_err(|e| PdfError::Custom(format!("Office dosyası oluşturulamadı: {}", e)))?;
     Ok(())
 }
 

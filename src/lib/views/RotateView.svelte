@@ -9,6 +9,7 @@
   import { openPdf, type PdfDocHandle } from "../pdf";
   import { rotatePages, baseName } from "../api";
   import { pushToast, pendingFiles } from "../stores";
+  import { errorText, t, tr } from "../i18n";
   import { CheckSquare, Square, RotateCw } from "@lucide/svelte";
 
   $: if ($pendingFiles && $pendingFiles.targetView === "rotate") {
@@ -22,7 +23,7 @@
   let doc: PdfDocHandle | null = null;
   let items: GridItem[] = [];
   let selection = new Set<number>();
-  let previewPage: number | null = null;
+  let previewIndex: number | null = null;
   let busy = false;
 
   async function load(paths: string[]) {
@@ -35,7 +36,7 @@
         rotation: 0,
       }));
     } catch (e) {
-      pushToast(`Açılamadı: ${e}`, "error");
+      pushToast(tr("Açılamadı: {error}", { error: errorText(e) }), "error");
     }
   }
 
@@ -44,7 +45,7 @@
     doc = null;
     items = [];
     selection = new Set();
-    previewPage = null;
+    previewIndex = null;
   }
 
   onDestroy(unload);
@@ -69,7 +70,7 @@
     const stem = baseName(doc.path).replace(/\.pdf$/i, "");
     const output = await save({
       filters: [{ name: "PDF", extensions: ["pdf"] }],
-      defaultPath: `${stem}_dondurulmus_${angle}deg.pdf`,
+      defaultPath: tr("{stem}_dondurulmus_{angle}deg.pdf", { stem, angle }),
     });
     if (!output) return;
     busy = true;
@@ -78,11 +79,11 @@
       const pages = [...selection].sort((a, b) => a - b).map((i) => i + 1);
       const result = await rotatePages(doc.path, pages, angle, output);
       const msg = pages.length > 0
-        ? `${pages.length} sayfa ${angle}° döndürülerek kaydedildi: ${baseName(result.outputs[0])}`
-        : `Tüm sayfalar ${angle}° döndürülerek kaydedildi: ${baseName(result.outputs[0])}`;
+        ? tr("{n} sayfa {angle}° döndürülerek kaydedildi: {name}", { n: pages.length, angle, name: baseName(result.outputs[0]) })
+        : tr("Tüm sayfalar {angle}° döndürülerek kaydedildi: {name}", { angle, name: baseName(result.outputs[0]) });
       pushToast(msg, "success");
     } catch (e) {
-      pushToast(`Hata: ${e}`, "error");
+      pushToast(tr("Hata: {error}", { error: errorText(e) }), "error");
     } finally {
       busy = false;
     }
@@ -90,20 +91,20 @@
 </script>
 
 <ToolHeader
-  title="Sayfa Döndür"
-  description="Döndürmek istediğiniz sayfaları seçip açıyı belirleyerek kaydedin (seçim yapmazsanız tüm belge döndürülür)."
+  title={$t("Sayfa Döndür")}
+  description={$t("Döndürmek istediğiniz sayfaları seçip açıyı belirleyerek kaydedin (seçim yapmazsanız tüm belge döndürülür).")}
 >
   {#if doc}
     <div class="flex items-center gap-1.5">
-      <ActionButton variant="secondary" label="90° Döndür" icon={RotateCw} {busy} onClick={() => run(90)} />
-      <ActionButton variant="secondary" label="180° Döndür" icon={RotateCw} {busy} onClick={() => run(180)} />
-      <ActionButton variant="secondary" label="270° Döndür" icon={RotateCw} {busy} onClick={() => run(270)} />
+      <ActionButton variant="ghost" label={$t("{angle}° Döndür", { angle: 90 })} {busy} onClick={() => run(90)}><RotateCw size={15} /></ActionButton>
+      <ActionButton variant="ghost" label={$t("{angle}° Döndür", { angle: 180 })} {busy} onClick={() => run(180)}><RotateCw size={15} /></ActionButton>
+      <ActionButton variant="ghost" label={$t("{angle}° Döndür", { angle: 270 })} {busy} onClick={() => run(270)}><RotateCw size={15} /></ActionButton>
     </div>
   {/if}
 </ToolHeader>
 
 {#if !doc}
-  <FileDropzone extensions={["pdf"]} label="Döndürülecek PDF'i sürükleyin veya seçin" onFiles={load} />
+  <FileDropzone extensions={["pdf"]} label={$t("Döndürülecek PDF'i sürükleyin veya seçin")} onFiles={load} />
 {:else}
   <div class="mb-3 flex items-center justify-between rounded-xl border border-zinc-200 bg-white p-2.5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
     <div class="flex items-center gap-2">
@@ -112,7 +113,7 @@
         class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
         on:click={selectAll}
       >
-        <CheckSquare size={13} /> Tümünü Seç
+        <CheckSquare size={13} /> {$t("Tümünü Seç")}
       </button>
 
       <button
@@ -121,18 +122,18 @@
         class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
         on:click={clearSelection}
       >
-        <Square size={13} /> Seçimi Kaldır
+        <Square size={13} /> {$t("Seçimi Kaldır")}
       </button>
 
       <div class="h-4 w-px bg-zinc-200 dark:bg-zinc-800 mx-1"></div>
 
       {#if selection.size > 0}
         <span class="rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-semibold text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
-          {selection.size} / {doc.pageCount} sayfa seçildi
+          {$t("{selected} / {n} sayfa seçildi", { selected: selection.size, n: doc.pageCount })}
         </span>
       {:else}
         <span class="text-xs text-zinc-500 dark:text-zinc-400">
-          Seçim yapılmadı (Tüm sayfalar döndürülecek)
+          {$t("Seçim yapılmadı (Tüm sayfalar döndürülecek)")}
         </span>
       {/if}
     </div>
@@ -149,15 +150,15 @@
     renderPage={doc.renderPage}
     onToggleSelect={toggleSelection}
     onSelect={(_, i) => toggleSelection(i)}
-    onPreview={(i) => (previewPage = items[i].page)}
+    onPreview={(i) => (previewIndex = i)}
   />
 {/if}
 
-{#if previewPage !== null && doc}
+{#if previewIndex !== null && doc}
   <PreviewModal
-    page={previewPage}
-    pageCount={doc.pageCount}
+    {items}
+    index={previewIndex}
     renderPage={doc.renderPage}
-    onClose={() => (previewPage = null)}
+    onClose={() => (previewIndex = null)}
   />
 {/if}

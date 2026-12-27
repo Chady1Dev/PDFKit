@@ -183,6 +183,29 @@ def patch_docx_table_performance():
         pass
 
 
+def _is_table(page, drawings, region) -> bool:
+    """True if the region only has upright lines and boxes, and a table fills most of it."""
+    import pymupdf
+
+    for drawing in drawings:
+        if not pymupdf.Rect(drawing["rect"]).intersects(region):
+            continue
+        for item in drawing["items"]:
+            if item[0] == "re":
+                continue
+            if item[0] != "l":
+                return False
+            start, end = item[1], item[2]
+            if abs(start.x - end.x) > 1 and abs(start.y - end.y) > 1:
+                return False
+
+    for table in page.find_tables(clip=region).tables:
+        covered = pymupdf.Rect(table.bbox).intersect(region)
+        if table.row_count >= 2 and table.col_count >= 2 and covered.get_area() > 0.6 * region.get_area():
+            return True
+    return False
+
+
 def patch_pdf2docx_layout_protection():
     """
     Adds Complex Graphic Region detection and protection layer to RawPageFitz.extract_raw_dict.
@@ -249,6 +272,9 @@ def patch_pdf2docx_layout_protection():
                     )
                     complex_regions.append(padded)
 
+            # Tables made of lines and shaded rows look complex too, but Word can hold them.
+            if complex_regions:
+                complex_regions = [r for r in complex_regions if not _is_table(page, drawings, r)]
             if not complex_regions:
                 return raw_dict
 

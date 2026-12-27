@@ -10,6 +10,14 @@
   src: url('/fonts/PaytoneOne-Regular.ttf') format('truetype');
 }
 
+/* Scroll bars and native controls follow the theme. */
+:root {
+  color-scheme: light;
+}
+:root.dark {
+  color-scheme: dark;
+}
+
 html,
 body,
 #app {

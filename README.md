@@ -17,8 +17,8 @@
 
 <br/>
 
-[📥 Windows Installer (.exe)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.1.0/PDFkit_1.1.0_x64-setup.exe) • 
-[🏢 Enterprise Deployment Package (.msi)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.1.0/PDFkit_1.1.0_x64_tr-TR.msi) • 
+[📥 Windows Installer (.exe)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.2.0/PDFkit_1.2.0_x64-setup.exe) • 
+[🏢 Enterprise Deployment Package (.msi)](https://github.com/Chady1Dev/PDFKit/releases/download/v1.2.0/PDFkit_1.2.0_x64_tr-TR.msi) • 
 [📖 Technical Documentation](DOCUMENTATION.md)
 
 </div>
@@ -48,7 +48,7 @@ In everyday document workflows, users are typically forced to choose between two
 | :--- | :---: | :---: | :---: |
 | **License** | Free & open source | Free, proprietary | Free & open source |
 | **Platform** | Windows | Windows, macOS, Mobile | Windows, macOS, Linux |
-| **Installed Size** | **14 MB** | ~1.1 GB | ~340 MB |
+| **Installed Size** | **18 MB** | ~1.1 GB | ~340 MB |
 | **PDF Edit - RAM Usage** | **~300 MB** | ~620 MB | ~ Froze / Not Responding |
 | **Account / Network** | Not required *(100% Offline)* | Some features require login | Not required |
 
@@ -63,6 +63,7 @@ In everyday document workflows, users are typically forced to choose between two
 | Encryption and permissions | ✅ | ❌ Paid version only | ✅ On export |
 | Compression | ✅ | ❌ Paid version only | ⚠️ On export |
 | True physical redaction | ✅ | ❌ Paid version only | ⚠️ Flattens entire doc to raster images |
+| Text recognition (OCR) in scans | ✅ | ❌ Paid version only | ❌ |
 | Watermark removal | ✅ | ❌ Paid version only | ❌ |
 | PDF → Word / Excel / PowerPoint | ✅ *(Python required for Word and PPTx)* | ❌ Paid version only | ❌ |
 | Document layout preservation | ✅ | ✅ | ⚠️ Opens as vector drawing, layout may drift |
@@ -82,10 +83,14 @@ https://github.com/user-attachments/assets/a4c56783-6342-4612-a137-90294922c5ff
 ## ✨ Key Features
 
 ### 🛡️ 1. Zero-Network Security Model
-The application is compiled with a strict Content Security Policy (CSP). It cannot initiate external HTTP/WebSocket requests, and contains zero telemetry, analytics, or hidden background services.
+Your documents never leave your computer. The interface is locked down by a strict Content Security Policy (CSP) that blocks every external address, the Rust core contains no networking library, and there is no telemetry, analytics, or background service.
+
+The one exception is yours to trigger: the optional **"install Python"** button for Office conversion downloads Python and its packages from their official sources (winget and PyPI). Nothing is downloaded unless you click it, and [offline installation](DOCUMENTATION.md#23-python-bağımlılıkları) is possible too.
 
 ### 🪓 2. Permanent and Physical Redaction
-Conventional tools merely draw a black rectangle over sensitive text; the underlying text can still be selected and copied. In PDFkit, when saving a redacted page, the **original text, font glyphs, and character bytecode are permanently stripped from the file stream.** The information can never be recovered.
+Conventional tools merely draw a black rectangle over sensitive text; the underlying text can still be selected and copied. In PDFkit, a redacted page is turned into an image and **everything that belonged to the original page is deleted from the file:** text, scanned images, form values, links, and tags. If any deleted object were still present, PDFkit refuses to save the file.
+
+Redaction applies to the pages you mark. If the same information also appears on another page or in an attachment, redact it there as well and run the **Metadata & Hidden Data Sanitizer**.
 
 ### 🎯 3. Intelligent Watermark Removal
 Removes intrusive diagonal or transparent watermarks from university course notes, open university exam papers, and official draft documents in a single click without disturbing content flow. Header, body, and footer zones can be targeted independently.
@@ -97,17 +102,21 @@ Dual-column text flow heuristics, advanced table reconstruction, and full Unicod
 - **Page Management:** Drag-and-drop page reordering, rotating, deleting, splitting, and merging.
 - **Content Editing:** Add text, shapes, highlights, and handwritten signatures.
 - **Form Filling:** Detect AcroForm fields and fill them out with full Turkish character support.
-- **Security & Enterprise Suite:** AES-256 encryption & permission controls, inline in-memory password unlock in Editor & Compare views, **PAdES E-Signature / Digital Seal** certificate & `/ByteRange` verification, and one-click **Metadata & Hidden Data Sanitizer**.
+- **Editor Text & Bookmarks:** Text you add is saved as real text that can be searched and copied, and the document's bookmarks appear in the sidebar.
+- **Text Recognition (OCR):** Makes scanned documents searchable or saves their text as TXT, using the recognition engine built into Windows. Fully offline; recognises the languages installed in Windows.
+- **Security & Enterprise Suite:** AES-256 encryption & permission controls, inline in-memory password unlock in Editor & Compare views, and one-click **Metadata & Hidden Data Sanitizer**.
+- **E-Signature / Digital Seal Verification (PAdES):** Checks cryptographically whether the document changed after signing, and whether the certificate is trusted on your computer. Works offline, so it does not check whether a certificate has been revoked.
 - **PDF Comparison:** Side-by-side text, pixel, and structural comparison with offline HTML/CSV/JSON report export.
 - **Quick Command Palette (`Ctrl + K`):** Instant keyboard access to page jumping, tool switching, dark mode, and recent files.
 - **Compression:** Lossless and balanced compression profiles.
-- **Direct Printing:** Hardware-accelerated direct communication with Windows printer drivers.
+- **Direct Printing:** Sharp output at the printer's own resolution (up to 600 DPI), with scaling, multiple pages per sheet, and collation.
+- **Turkish and English interface.**
 
 ---
 
 ## 📦 Optional Python Runtime for Office Conversion
 
-All core features of PDFkit (editing, redaction, page management, watermarking, forms) work **with zero additional setup or dependencies.** Having Python installed is recommended for high-fidelity Word and PowerPoint export.
+All core features of PDFkit (editing, redaction, page management, OCR, watermarking, forms) work **with zero additional setup or dependencies.** Python is only needed for Word and PowerPoint export; Excel and TXT export also work without it, in a simpler form.
 
 ---
 
@@ -117,14 +126,13 @@ PDFkit is delivered as an `.msi` package ready for centralized deployment via Ac
 
 ```powershell
 # Silent unattended installation
-msiexec.exe /i "PDFkit_1.1.0_x64_tr-TR.msi" /qn /norestart
+msiexec.exe /i "PDFkit_1.2.0_x64_tr-TR.msi" /qn /norestart
 
 # Silent uninstall
-msiexec.exe /x "PDFkit_1.1.0_x64_tr-TR.msi" /qn /norestart
+msiexec.exe /x "PDFkit_1.2.0_x64_tr-TR.msi" /qn /norestart
 ```
 For detailed guidance, refer to [DOCUMENTATION.md](DOCUMENTATION.md).
 
-> 📌 **Important Note:** For optimal results, please ensure you are using the latest version of the application. Our PDF to Word, Excel, and PowerPoint conversion engine is continuously updated and improved.
 ---
 
 ## 🔒 Windows SmartScreen Notice

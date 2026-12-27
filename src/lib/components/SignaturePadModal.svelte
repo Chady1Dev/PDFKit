@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { X, Check, Eraser, Upload, PenLine, Type, RefreshCw } from "@lucide/svelte";
+  import { t, tr } from "../i18n";
 
   export let onClose: () => void;
   export let onSaveSignature: (dataUrl: string) => void;
@@ -88,7 +89,7 @@
     tCtx.font = `italic 42px ${typedFont}, 'Segoe Script', 'Brush Script MT', cursive`;
     tCtx.textBaseline = "middle";
     tCtx.textAlign = "center";
-    tCtx.fillText(typedName || "İmza", tempCanvas.width / 2, tempCanvas.height / 2);
+    tCtx.fillText(typedName || tr("İmza"), tempCanvas.width / 2, tempCanvas.height / 2);
     return tempCanvas.toDataURL("image/png");
   }
 
@@ -112,7 +113,7 @@
   <div class="w-full max-w-lg rounded-2xl border border-zinc-200 bg-white p-6 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
     <!-- Header -->
     <div class="flex items-center justify-between border-b border-zinc-100 pb-3 dark:border-zinc-800">
-      <h3 class="text-lg font-bold text-zinc-900 dark:text-zinc-100">İmza Ekle</h3>
+      <h3 class="text-lg font-bold text-zinc-900 dark:text-zinc-100">{$t("İmza Ekle")}</h3>
       <button class="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200" on:click={onClose}>
         <X size={18} />
       </button>
@@ -124,19 +125,19 @@
         class="flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all {activeTab === 'draw' ? 'bg-white text-indigo-600 shadow-sm dark:bg-zinc-700 dark:text-indigo-400' : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'}"
         on:click={() => { activeTab = "draw"; setTimeout(initCanvas, 50); }}
       >
-        <PenLine size={14} /> Çiz
+        <PenLine size={14} /> {$t("Çiz")}
       </button>
       <button
         class="flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all {activeTab === 'type' ? 'bg-white text-indigo-600 shadow-sm dark:bg-zinc-700 dark:text-indigo-400' : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'}"
         on:click={() => (activeTab = "type")}
       >
-        <Type size={14} /> Yaz
+        <Type size={14} /> {$t("Yaz")}
       </button>
       <button
         class="flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all {activeTab === 'upload' ? 'bg-white text-indigo-600 shadow-sm dark:bg-zinc-700 dark:text-indigo-400' : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'}"
         on:click={() => (activeTab = "upload")}
       >
-        <Upload size={14} /> Görsel Yükle
+        <Upload size={14} /> {$t("Görsel Yükle")}
       </button>
     </div>
 
@@ -159,18 +160,18 @@
           ></canvas>
           {#if !hasDrawn}
             <div class="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-zinc-400">
-              Buraya farenizle veya dokunmatik ekranınızla imzanızı çizin
+              {$t("Buraya farenizle veya dokunmatik ekranınızla imzanızı çizin")}
             </div>
           {/if}
         </div>
 
         <div class="flex items-center justify-between text-xs text-zinc-500">
           <div class="flex items-center gap-2">
-            <span>Renk:</span>
+            <span>{$t("Renk:")}</span>
             {#each ["#0f172a", "#1d4ed8", "#b91c1c"] as c}
               <button
-                title="Renk: {c}"
-                aria-label="Renk: {c}"
+                title={$t("Renk: {c}", { c })}
+                aria-label={$t("Renk: {c}", { c })}
                 class="h-5 w-5 rounded-full border-2 {penColor === c ? 'border-indigo-500 ring-2 ring-indigo-200' : 'border-transparent'}"
                 style="background-color: {c}"
                 on:click={() => (penColor = c)}
@@ -181,24 +182,24 @@
             class="flex items-center gap-1 text-zinc-500 hover:text-red-500"
             on:click={clearCanvas}
           >
-            <Eraser size={13} /> Temizle
+            <Eraser size={13} /> {$t("Temizle")}
           </button>
         </div>
       </div>
     {:else if activeTab === "type"}
       <div class="flex flex-col gap-3 py-2">
         <label class="flex flex-col gap-1 text-xs text-zinc-500 dark:text-zinc-400">
-          İsim / Soyisim
+          {$t("İsim / Soyisim")}
           <input
             type="text"
             bind:value={typedName}
-            placeholder="Ad Soyad"
+            placeholder={$t("Ad Soyad")}
             class="rounded-xl border border-zinc-300 bg-white px-3 py-2.5 text-sm dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
           />
         </label>
         <div class="flex h-28 items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-950">
           <span style="font-family: {typedFont}, 'Segoe Script', cursive; font-size: 32px; color: {penColor}; font-style: italic;">
-            {typedName || "İmza Önizleme"}
+            {typedName || $t("İmza Önizleme")}
           </span>
         </div>
       </div>
@@ -207,12 +208,12 @@
         {#if !uploadedImage}
           <label class="flex h-36 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-zinc-300 bg-zinc-50 p-4 text-center hover:border-indigo-400 dark:border-zinc-700 dark:bg-zinc-950">
             <Upload size={24} class="text-zinc-400" />
-            <span class="text-xs text-zinc-500 dark:text-zinc-400">İmza görseli (PNG veya JPG) seçin</span>
+            <span class="text-xs text-zinc-500 dark:text-zinc-400">{$t("İmza görseli (PNG veya JPG) seçin")}</span>
             <input type="file" accept="image/png,image/jpeg" class="hidden" on:change={handleFileUpload} />
           </label>
         {:else}
           <div class="relative flex h-36 items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-950">
-            <img src={uploadedImage} alt="İmza" class="max-h-full max-w-full object-contain" />
+            <img src={uploadedImage} alt={$t("İmza")} class="max-h-full max-w-full object-contain" />
             <button
               class="absolute right-2 top-2 rounded-lg bg-zinc-800/80 p-1 text-white hover:bg-red-600"
               on:click={() => (uploadedImage = null)}
@@ -230,14 +231,14 @@
         class="rounded-xl border border-zinc-200 px-4 py-2 text-xs font-semibold text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
         on:click={onClose}
       >
-        İptal
+        {$t("İptal")}
       </button>
       <button
         class="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
         disabled={(activeTab === 'draw' && !hasDrawn) || (activeTab === 'upload' && !uploadedImage) || (activeTab === 'type' && !typedName.trim())}
         on:click={submit}
       >
-        <Check size={14} /> İmzayı Sayfaya Ekle
+        <Check size={14} /> {$t("İmzayı Sayfaya Ekle")}
       </button>
     </div>
   </div>

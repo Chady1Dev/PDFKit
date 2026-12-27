@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import {
     X, ChevronLeft, ChevronRight, HelpCircle, Info, Printer,
     Layers, Check, LayoutGrid, FileText, Settings
@@ -11,19 +12,26 @@
     openPrinterProperties,
     directPrintPages,
     type PrinterInfo,
+    type PrintOptions,
+    type PrintOverlay,
+    type PrintProgress,
+    type PrintRasterPage,
   } from "../api";
+  import { drawSingleAnnotation } from "../editor/render";
   import { pushToast } from "../stores";
+  import { errorText, msg, t, tr } from "../i18n";
 
   export let doc: OpenDocument;
   export let onClose: () => void;
 
   // Printer selection
+  /** Also what the core reports if it finds no printer; every other name comes from Windows. */
+  const DEFAULT_PRINTER: string = msg("Varsayılan Sistem Yazıcısı");
   let printerList: PrinterInfo[] = [];
-  let printerName = "Varsayılan Sistem Yazıcısı";
+  let printerName = DEFAULT_PRINTER;
   let copies = 1;
   let collate = true; // Harmanla
   let isGrayscale = false;
-  let saveInk = false;
 
   // Pages to print
   let pageSelection: "all" | "current" | "range" = "all";
@@ -31,7 +39,9 @@
   let previewTargetIndex = 0;
 
   // Sizing & tabs
-  let activeTab: "size" | "poster" | "multiple" | "booklet" = "size";
+  type LayoutTab = "size" | "multiple";
+  const LAYOUT_TABS: [LayoutTab, string][] = [["size", msg("Boyut")], ["multiple", msg("Çoklu (N-Up)")]];
+  let activeTab: LayoutTab = "size";
   let sizingMode: "fit" | "actual" | "shrink" | "custom" = "fit";
   let customScale = 100;
 
@@ -55,29 +65,29 @@
   const paperDimensions: Record<string, { label: string; widthMm: number; heightMm: number; css: string }> = {
     A4: { label: "A4 (210 x 297 mm)", widthMm: 210, heightMm: 297, css: "A4" },
     A3: { label: "A3 (297 x 420 mm)", widthMm: 297, heightMm: 420, css: "A3" },
-    Letter: { label: "Letter (215,9 x 279,4 mm)", widthMm: 215.9, heightMm: 279.4, css: "letter" },
-    Legal: { label: "Legal (215,9 x 355,6 mm)", widthMm: 215.9, heightMm: 355.6, css: "legal" },
+    Letter: { label: msg("Letter (215,9 x 279,4 mm)"), widthMm: 215.9, heightMm: 279.4, css: "letter" },
+    Legal: { label: msg("Legal (215,9 x 355,6 mm)"), widthMm: 215.9, heightMm: 355.6, css: "legal" },
   };
 
   // Preview state
   let previewCanvas: HTMLCanvasElement;
   let isRenderingPreview = false;
   let isPrinting = false;
+  let printProgress: PrintProgress | null = null;
+  // Set after the Windows renderer failed mid-job, so a retry goes through pdf.js.
+  let preferPdfJs = false;
+
+  $: printerLabel = (name: string) => (name === DEFAULT_PRINTER ? $t(name) : name);
 
   // Calculated info
   $: targetPages = parsePageRange(pageSelection, pageRange, doc);
   $: if (previewTargetIndex >= targetPages.length) {
     previewTargetIndex = Math.max(0, targetPages.length - 1);
   }
-  $: currentPreviewPageNum = targetPages[previewTargetIndex] || 1;
-  $: totalSheets = calculateTotalSheets(targetPages.length, activeTab, pagesPerSheet);
-
-  function calculateTotalSheets(pageCount: number, tab: string, nup: number): number {
-    if (tab === "multiple") {
-      return Math.ceil(pageCount / nup);
-    }
-    return pageCount;
-  }
+  $: pagesOnSheet = activeTab === "multiple" ? pagesPerSheet : 1;
+  $: totalSheets = Math.ceil(targetPages.length / pagesOnSheet);
+  $: previewSheet = Math.floor(previewTargetIndex / pagesOnSheet);
+  $: currentPreviewPageNum = targetPages[previewSheet * pagesOnSheet] || 1;
 
   function parsePageRange(sel: string, rng: string, currentDoc: OpenDocument): number[] {
     if (sel === "current") return [currentDoc.currentPage];
@@ -90,19 +100,19 @@
       const trimmed = part.trim();
       if (trimmed.includes("-")) {
         const [start, end] = trimmed.split("-").map(Number);
-        if (!isNaN(start) && !isNaN(end)) {
+        if (Number.isInteger(start) && Number.isInteger(end)) {
           for (let i = Math.max(1, start); i <= Math.min(currentDoc.pageCount, end); i++) {
             pages.add(i);
           }
         }
       } else {
         const p = Number(trimmed);
-        if (!isNaN(p) && p >= 1 && p <= currentDoc.pageCount) {
+        if (Number.isInteger(p) && p >= 1 && p <= currentDoc.pageCount) {
           pages.add(p);
         }
       }
     }
-    return pages.size > 0 ? Array.from(pages).sort((a, b) => a - b) : [1];
+    return Array.from(pages).sort((a, b) => a - b);
   }
 
   onMount(async () => {
@@ -124,15 +134,49 @@
     if (isOpeningProperties) return;
     isOpeningProperties = true;
     try {
-      pushToast(`'${printerName}' yazıcı tercihleri penceresi açılıyor...`, "info");
+      pushToast(tr("'{printer}' yazıcı tercihleri penceresi açılıyor...", { printer: printerLabel(printerName) }), "info");
       await openPrinterProperties(printerName);
     } catch (e) {
-      pushToast(`Yazıcı özellikleri açılamadı: ${e}`, "error");
+      pushToast(tr("Yazıcı özellikleri açılamadı: {error}", { error: tr(String(e)) }), "error");
     } finally {
       isOpeningProperties = false;
     }
   }
 
+
+  // Same values as the print layout in printer.rs, so preview and paper agree.
+  const NUP_MARGIN_MM = 9.5;
+  const NUP_GUTTER_MM = 3;
+  const PT_TO_MM = 25.4 / 72;
+
+  /**
+   * Scale for everything the webview rasterises for print: 300 DPI, less for
+   * poster-sized pages whose canvas would get too large. The page itself is
+   * normally rendered natively at the printer's own resolution.
+   */
+  const rasterScale = (width: number, height: number) =>
+    Math.min(300 / 72, Math.sqrt(40_000_000 / (width * height)), 16_000 / Math.max(width, height));
+
+  /** Draws the page's annotations on a transparent canvas, or returns null if there are none. */
+  async function renderMarks(pageNum: number, width: number, height: number, scale: number): Promise<HTMLCanvasElement | null> {
+    const list = doc.annotations?.[pageNum] ?? [];
+    if (list.length === 0) return null;
+    for (const item of list) {
+      if (item.type === "image" && item.imageData && !item.imageEl?.naturalWidth) {
+        const img = new Image();
+        img.src = item.imageData;
+        await img.decode();
+        item.imageEl = img;
+      }
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d")!;
+    ctx.scale(scale, scale);
+    for (const item of list) drawSingleAnnotation(ctx, item, scale);
+    return canvas;
+  }
 
   async function renderSinglePageToCanvas(pageNum: number, scale = 0.8): Promise<HTMLCanvasElement> {
     const rendered = await doc.handle.renderPage(pageNum, scale);
@@ -144,59 +188,36 @@
     if (commentsMode !== "marks_only") {
       ctx.drawImage(rendered, 0, 0);
     }
-
-    // Draw annotations if requested
-    if (commentsMode !== "doc_only" && doc.annotations && doc.annotations[pageNum]) {
-      const list = doc.annotations[pageNum];
-      ctx.save();
-      ctx.scale(scale, scale);
-      for (const item of list) {
-        ctx.save();
-        if (item.type === "redact") {
-          ctx.fillStyle = "#000000";
-          ctx.fillRect(item.x || 0, item.y || 0, item.width || 0, item.height || 0);
-        } else if (item.type === "rect") {
-          ctx.strokeStyle = item.color || "#000";
-          ctx.lineWidth = item.strokeWidth || 3;
-          ctx.strokeRect(item.x || 0, item.y || 0, item.width || 0, item.height || 0);
-        } else if (item.type === "circle") {
-          ctx.strokeStyle = item.color || "#000";
-          ctx.lineWidth = item.strokeWidth || 3;
-          const rx = (item.width || 0) / 2;
-          const ry = (item.height || 0) / 2;
-          ctx.beginPath();
-          ctx.ellipse((item.x || 0) + rx, (item.y || 0) + ry, rx, ry, 0, 0, Math.PI * 2);
-          ctx.stroke();
-        } else if (item.type === "text" && item.text) {
-          ctx.font = `${item.fontSize || 18}px sans-serif`;
-          ctx.fillStyle = item.color || "#9333ea";
-          ctx.textBaseline = "top";
-          ctx.fillText(item.text, item.x || 0, item.y || 0);
-        } else if ((item.type === "stroke" || item.type === "highlighter") && item.points && item.points.length > 1) {
-          ctx.strokeStyle = item.color || (item.type === "highlighter" ? "rgba(250,204,21,0.45)" : "#000");
-          ctx.lineWidth = item.type === "highlighter" ? 18 : (item.strokeWidth || 3);
-          ctx.lineCap = "round";
-          ctx.lineJoin = "round";
-          ctx.beginPath();
-          ctx.moveTo(item.points[0].x, item.points[0].y);
-          for (let i = 1; i < item.points.length; i++) ctx.lineTo(item.points[i].x, item.points[i].y);
-          ctx.stroke();
-        } else if (item.type === "image" && item.imageEl) {
-          ctx.drawImage(item.imageEl, item.x || 0, item.y || 0, item.width || 120, item.height || 60);
-        }
-        ctx.restore();
-      }
-      ctx.restore();
+    if (commentsMode !== "doc_only") {
+      const marks = await renderMarks(pageNum, canvas.width, canvas.height, scale);
+      if (marks) ctx.drawImage(marks, 0, 0);
     }
-
     return canvas;
   }
 
+  async function canvasToPng(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+    // Free the pixels now instead of waiting for garbage collection.
+    canvas.width = canvas.height = 0;
+    if (!blob) throw new Error(msg("Baskı sayfası oluşturulamadı."));
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  const PREVIEW_SCALE = 0.7;
+
+  /** Keeps an emptied or out-of-range number field from breaking the layout. */
+  const clampPercent = (value: number) => Math.min(400, Math.max(25, value || 100));
+
+  /** Lets a preview that is still being drawn notice that a newer one has started. */
+  let previewRun = 0;
+
   async function renderPreview() {
     if (!doc || !previewCanvas) return;
+    const run = ++previewRun;
     isRenderingPreview = true;
     try {
-      const rendered = await renderSinglePageToCanvas(currentPreviewPageNum, 0.7);
+      const rendered = await renderSinglePageToCanvas(currentPreviewPageNum, PREVIEW_SCALE);
+      if (run !== previewRun) return;
       const isLandscape = orientation === "landscape" || (orientation === "auto" && rendered.width > rendered.height);
       currentDetectedLandscape = isLandscape;
 
@@ -217,27 +238,31 @@
 
       if (activeTab === "multiple") {
         // N-up preview
-        const startIndex = currentPreviewPageNum;
         const count = pagesPerSheet;
+        const sheetPages = targetPages.slice(previewSheet * count, (previewSheet + 1) * count);
         const cols = count === 2 ? (isLandscape ? 2 : 1) : 2;
         const rows = count === 2 ? (isLandscape ? 1 : 2) : (count === 4 ? 2 : 3);
-        const cellW = (sheetW - 24) / cols;
-        const cellH = (sheetH - 24) / rows;
+        const pxPerMm = sheetW / (isLandscape ? paperInfo.heightMm : paperInfo.widthMm);
+        const margin = NUP_MARGIN_MM * pxPerMm;
+        const gutter = NUP_GUTTER_MM * pxPerMm;
+        const cellW = (sheetW - 2 * margin) / cols;
+        const cellH = (sheetH - 2 * margin) / rows;
+        const boxW = cellW - 2 * gutter;
+        const boxH = cellH - 2 * gutter;
 
-        for (let i = 0; i < count; i++) {
-          const p = startIndex + i;
-          if (p > doc.pageCount) break;
+        for (let i = 0; i < sheetPages.length; i++) {
           const col = pageOrder === "horizontal" ? (i % cols) : Math.floor(i / rows);
           const row = pageOrder === "horizontal" ? Math.floor(i / cols) : (i % rows);
-          const x = 12 + col * cellW + 4;
-          const y = 12 + row * cellH + 4;
-          const pCanvas = await renderSinglePageToCanvas(p, 0.35);
+          const x = margin + col * cellW + gutter;
+          const y = margin + row * cellH + gutter;
+          const pCanvas = await renderSinglePageToCanvas(sheetPages[i], 0.35);
+          if (run !== previewRun) return;
 
-          const fitScale = Math.min((cellW - 8) / pCanvas.width, (cellH - 8) / pCanvas.height);
+          const fitScale = Math.min(boxW / pCanvas.width, boxH / pCanvas.height);
           const drawW = pCanvas.width * fitScale;
           const drawH = pCanvas.height * fitScale;
-          const drawX = x + (cellW - 8 - drawW) / 2;
-          const drawY = y + (cellH - 8 - drawH) / 2;
+          const drawX = x + (boxW - drawW) / 2;
+          const drawY = y + (boxH - drawH) / 2;
 
           ctx.drawImage(pCanvas, drawX, drawY, drawW, drawH);
           if (printPageBorders) {
@@ -258,23 +283,17 @@
         const availW = Math.max(20, sheetW - ml - mr);
         const availH = Math.max(20, sheetH - mt - mb);
 
-        let drawW = rendered.width;
-        let drawH = rendered.height;
-
-        if (sizingMode === "custom") {
-          const s = (customScale / 100) * Math.min(availW / rendered.width, availH / rendered.height);
-          drawW = rendered.width * s;
-          drawH = rendered.height * s;
-        } else if (sizingMode === "actual") {
-          const s = 0.5; // Normalized 100% representation
-          drawW = rendered.width * s;
-          drawH = rendered.height * s;
-        } else {
-          // Fit
-          const fitScale = Math.min(availW / rendered.width, availH / rendered.height);
-          drawW = rendered.width * fitScale;
-          drawH = rendered.height * fitScale;
-        }
+        // Canvas pixels to sheet pixels at 100 %, and the factor that fills the margins.
+        const realScale = (PT_TO_MM * scaleFactor) / PREVIEW_SCALE;
+        const fitScale = Math.min(availW / rendered.width, availH / rendered.height);
+        const drawScale = {
+          fit: fitScale,
+          actual: realScale,
+          shrink: Math.min(fitScale, realScale),
+          custom: realScale * (clampPercent(customScale) / 100),
+        }[sizingMode];
+        const drawW = rendered.width * drawScale;
+        const drawH = rendered.height * drawScale;
 
         const drawX = ml + (availW - drawW) / 2;
         const drawY = mt + (availH - drawH) / 2;
@@ -291,7 +310,7 @@
     } catch (e) {
       console.warn("Preview render error:", e);
     } finally {
-      isRenderingPreview = false;
+      if (run === previewRun) isRenderingPreview = false;
     }
   }
 
@@ -300,6 +319,8 @@
     commentsMode ||
     activeTab ||
     pagesPerSheet ||
+    pageOrder ||
+    printPageBorders ||
     orientation ||
     isGrayscale ||
     paperSize ||
@@ -310,50 +331,118 @@
     renderPreview();
   }
 
+  function printOptions(): PrintOptions {
+    const nup = activeTab === "multiple";
+    return {
+      printer_name: printerName,
+      doc_title: doc.name,
+      copies: Math.min(99, Math.max(1, Math.floor(copies || 1))),
+      collate,
+      orientation,
+      margins: nup
+        ? { left: NUP_MARGIN_MM, right: NUP_MARGIN_MM, top: NUP_MARGIN_MM, bottom: NUP_MARGIN_MM }
+        : { left: marginLeftMm, right: marginRightMm, top: marginTopMm, bottom: marginBottomMm },
+      grayscale: isGrayscale,
+      sizing: sizingMode,
+      custom_scale: clampPercent(customScale),
+      pages_per_sheet: nup ? pagesPerSheet : 1,
+      page_order: pageOrder,
+      page_borders: printPageBorders,
+    };
+  }
+
+  /**
+   * Lets Windows render the PDF at the printer's resolution. Only annotations
+   * are rasterised here. Returns false if Windows cannot open the file, in
+   * which case nothing has been printed.
+   */
+  async function printNatively(options: PrintOptions, pages: number[]): Promise<boolean> {
+    const overlays: PrintOverlay[] = [];
+    if (commentsMode !== "doc_only") {
+      for (const page of pages) {
+        if (!doc.annotations?.[page]?.length) continue;
+        const { width, height } = await doc.handle.getPageDimensions(page);
+        const scale = rasterScale(width, height);
+        const marks = await renderMarks(page, Math.ceil(width * scale), Math.ceil(height * scale), scale);
+        if (marks) overlays.push({ page, png: await canvasToPng(marks) });
+      }
+    }
+    const response = await directPrintPages({
+      document: {
+        options,
+        source_path: doc.path,
+        source_bytes: doc.cleanPdfBytes ?? doc.decryptedBytes ?? null,
+        pages,
+        overlays,
+        marks_only: commentsMode === "marks_only",
+      },
+    });
+    if (!response.fallback_reason) return true;
+    if (response.job_cancelled) {
+      preferPdfJs = true;
+      throw new Error(
+        tr('{reason}. İş iptal edildi; yeniden "Yazdır" derseniz yedek yöntem kullanılacak.', {
+          reason: tr(response.fallback_reason),
+        })
+      );
+    }
+    console.warn("Windows PDF renderer unavailable, using pdf.js:", response.fallback_reason);
+    return false;
+  }
+
+  /** Fallback: rasterises with pdf.js and hands over one sheet at a time. */
+  async function printWithPdfJs(options: PrintOptions, pages: number[]) {
+    const { session, sheets } = await directPrintPages({ begin: { options, pages } });
+    if (session === null) throw new Error(msg("Yazdırma oturumu açılamadı."));
+    try {
+      for (const [index, sheet] of sheets.entries()) {
+        const rasters: PrintRasterPage[] = [];
+        for (const page of sheet) {
+          const { width, height } = await doc.handle.getPageDimensions(page);
+          const png = await canvasToPng(await renderSinglePageToCanvas(page, rasterScale(width, height)));
+          rasters.push({ png, width_pt: width, height_pt: height });
+        }
+        await directPrintPages({ sheet: { session, pages: rasters } });
+        printProgress = { done: index + 1, total: sheets.length };
+      }
+      await directPrintPages({ end: { session } });
+    } catch (e) {
+      await directPrintPages({ abort: { session } }).catch(() => {});
+      throw e;
+    }
+  }
+
   async function handlePrint() {
     isPrinting = true;
+    printProgress = null;
+    let stopListening: (() => void) | undefined;
     try {
-      const pagesToPrint = targetPages;
-      if (pagesToPrint.length === 0) {
-        pushToast("Yazdırılacak sayfa seçilmedi.", "warning");
+      const pages = targetPages;
+      if (pages.length === 0) {
+        pushToast(tr("Yazdırılacak sayfa seçilmedi."), "warning");
         return;
       }
+      const options = printOptions();
+      const printer = printerLabel(printerName);
+      pushToast(
+        tr("{n} sayfa ({copies} kopya) '{printer}' yazıcısına doğrudan iletiliyor...", {
+          n: pages.length,
+          copies: options.copies,
+          printer,
+        }),
+        "info"
+      );
 
-      pushToast(`${pagesToPrint.length} sayfa (${copies} kopya) '${printerName}' yazıcısına doğrudan iletiliyor...`, "info");
+      stopListening = await listen<PrintProgress>("print-progress", (event) => (printProgress = event.payload));
+      const printed = !preferPdfJs && (await printNatively(options, pages));
+      if (!printed) await printWithPdfJs(options, pages);
 
-      // Render crisp print pages (~180-200 DPI)
-      const pagePngs: number[][] = [];
-      for (const p of pagesToPrint) {
-        const c = await renderSinglePageToCanvas(p, 2.0);
-        const blob = await new Promise<Blob | null>((resolve) => c.toBlob(resolve, "image/png"));
-        if (blob) {
-          const buf = await blob.arrayBuffer();
-          pagePngs.push(Array.from(new Uint8Array(buf)));
-        }
-      }
-
-      // DIRECT PRINT: Sends to Windows Print Spooler directly without any Edge browser popups!
-      await directPrintPages({
-        printer_name: printerName,
-        doc_title: doc.name,
-        page_pngs: pagePngs,
-        copies,
-        collate,
-        orientation,
-        margins: {
-          left: marginLeftMm,
-          right: marginRightMm,
-          top: marginTopMm,
-          bottom: marginBottomMm,
-        },
-        grayscale: isGrayscale,
-      });
-
-      pushToast(`Yazdırma komutu '${printerName}' yazıcısına başarıyla gönderildi.`, "success");
+      pushToast(tr("Yazdırma komutu '{printer}' yazıcısına başarıyla gönderildi.", { printer }), "success");
       onClose();
     } catch (e: any) {
-      pushToast(`Doğrudan yazdırma hatası: ${e}`, "error");
+      pushToast(tr("Doğrudan yazdırma hatası: {error}", { error: errorText(e) }), "error");
     } finally {
+      stopListening?.();
       isPrinting = false;
     }
   }
@@ -369,7 +458,7 @@
     <div class="flex items-center justify-between border-b border-zinc-200 bg-white/80 px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-800/80 rounded-t-xl">
       <div class="flex items-center gap-2">
         <Printer size={16} class="text-indigo-600 dark:text-indigo-400" />
-        <h3 class="text-sm font-semibold">Yazdır - {baseName(doc.name)}</h3>
+        <h3 class="text-sm font-semibold">{$t("Yazdır")} - {baseName(doc.name)}</h3>
       </div>
       <button
         class="rounded p-1 text-zinc-400 hover:bg-zinc-200 hover:text-zinc-800 dark:hover:bg-zinc-700 dark:hover:text-zinc-100"
@@ -386,34 +475,33 @@
         <!-- Top Yazıcı & Kopyalar -->
         <div class="rounded-lg border border-zinc-300 bg-white p-3 dark:border-zinc-700 dark:bg-zinc-800/60 shadow-2xs space-y-2.5">
           <div class="flex items-center gap-2">
-            <span class="w-14 font-medium text-zinc-700 dark:text-zinc-300">Yazıcı:</span>
+            <span class="w-14 font-medium text-zinc-700 dark:text-zinc-300">{$t("Yazıcı:")}</span>
             <select
               bind:value={printerName}
               class="flex-1 rounded border border-zinc-300 bg-white px-2 py-1 text-xs dark:border-zinc-600 dark:bg-zinc-800 font-medium"
             >
               {#if printerList.length > 0}
                 {#each printerList as p}
-                  <option value={p.name}>{p.name} {p.is_default ? '(Varsayılan)' : ''}</option>
+                  <option value={p.name}>{printerLabel(p.name)} {p.is_default ? $t('(Varsayılan)') : ''}</option>
                 {/each}
               {:else}
-                <option value="Varsayılan Sistem Yazıcısı">Varsayılan Sistem Yazıcısı</option>
-                <option value="Canon E410 series">Canon E410 series</option>
+                <option value={DEFAULT_PRINTER}>{$t(DEFAULT_PRINTER)}</option>
                 <option value="Microsoft Print to PDF">Microsoft Print to PDF</option>
               {/if}
             </select>
             <button
               class="rounded border border-zinc-300 px-2.5 py-1 text-xs bg-zinc-50 hover:bg-zinc-100 dark:border-zinc-600 dark:bg-zinc-700 font-medium flex items-center gap-1 text-zinc-700 dark:text-zinc-200 transition-colors shadow-2xs"
               on:click={openPropertiesDialog}
-              title="Resmi Windows/üretici yazıcı sürücüsü ayarlarını açar"
+              title={$t("Resmi Windows/üretici yazıcı sürücüsü ayarlarını açar")}
             >
               <Settings size={12} class="text-zinc-500" />
-              Yazıcı Özellikleri
+              {$t("Yazıcı Özellikleri")}
             </button>
           </div>
 
           <div class="flex flex-wrap items-center gap-4 pt-1 border-t border-zinc-100 dark:border-zinc-700/60">
             <div class="flex items-center gap-1.5">
-              <span class="font-medium text-zinc-700 dark:text-zinc-300">Kopyalar:</span>
+              <span class="font-medium text-zinc-700 dark:text-zinc-300">{$t("Kopyalar:")}</span>
               <input
                 type="number"
                 min="1"
@@ -425,63 +513,59 @@
             {#if copies > 1}
               <label class="flex items-center gap-1.5 cursor-pointer">
                 <input type="checkbox" bind:checked={collate} class="rounded accent-indigo-600" />
-                <span>Harmanla (1,2,3... 1,2,3...)</span>
+                <span>{$t("Harmanla (1,2,3... 1,2,3...)")}</span>
               </label>
             {/if}
             <label class="flex items-center gap-1.5 cursor-pointer">
               <input type="checkbox" bind:checked={isGrayscale} class="rounded accent-indigo-600" />
-              <span>Siyah-Beyaz Baskı (Gri Tonlama)</span>
-            </label>
-            <label class="flex items-center gap-1.5 cursor-pointer" title="Toner tüketimini azaltmak için kontrastı optimize eder">
-              <input type="checkbox" bind:checked={saveInk} class="rounded accent-indigo-600" />
-              <span>Mürekkep tasarrufu</span>
+              <span>{$t("Siyah-Beyaz Baskı (Gri Tonlama)")}</span>
             </label>
           </div>
         </div>
 
         <!-- Yazdırılacak Sayfalar -->
         <fieldset class="rounded-lg border border-zinc-300 bg-white p-3 dark:border-zinc-700 dark:bg-zinc-800/60 shadow-2xs">
-          <legend class="px-1 font-semibold text-zinc-800 dark:text-zinc-200">Yazdırılacak Sayfalar</legend>
+          <legend class="px-1 font-semibold text-zinc-800 dark:text-zinc-200">{$t("Yazdırılacak Sayfalar")}</legend>
           <div class="flex items-center gap-4 mt-1">
             <label class="flex items-center gap-1.5 cursor-pointer">
               <input type="radio" bind:group={pageSelection} value="all" class="accent-indigo-600" />
-              <span>Tümü ({doc.pageCount} sayfa)</span>
+              <span>{$t("Tümü ({n} sayfa)", { n: doc.pageCount })}</span>
             </label>
             <label class="flex items-center gap-1.5 cursor-pointer">
               <input type="radio" bind:group={pageSelection} value="current" class="accent-indigo-600" />
-              <span>Mevcut (s. {doc.currentPage})</span>
+              <span>{$t("Mevcut (s. {page})", { page: doc.currentPage })}</span>
             </label>
             <label class="flex items-center gap-1.5 cursor-pointer">
               <input type="radio" bind:group={pageSelection} value="range" class="accent-indigo-600" />
-              <span>Aralık:</span>
+              <span>{$t("Aralık:")}</span>
             </label>
             <input
               type="text"
               bind:value={pageRange}
               disabled={pageSelection !== "range"}
               class="w-28 rounded border border-zinc-300 px-2 py-0.5 text-xs dark:border-zinc-600 dark:bg-zinc-800 disabled:opacity-50 font-mono"
-              placeholder="Örn: 1-2, 4"
+              placeholder={$t("Örn: 1-2, 4")}
             />
           </div>
           <div class="mt-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-            Kuyruğa gönderilecek: <strong class="text-zinc-800 dark:text-zinc-200">{targetPages.length} sayfa</strong> ({totalSheets} yaprak)
+            {$t("Kuyruğa gönderilecek:")} <strong class="text-zinc-800 dark:text-zinc-200">{$t("{n} sayfa", { n: targetPages.length })}</strong> {$t("({n} yaprak)", { n: totalSheets })}
           </div>
         </fieldset>
 
         <!-- Sayfa Boyutlandırma ve İşleme (Adobe & SumatraPDF stili sekmeler) -->
         <fieldset class="rounded-lg border border-zinc-300 bg-white p-3 dark:border-zinc-700 dark:bg-zinc-800/60 shadow-2xs space-y-2.5">
           <legend class="px-1 font-semibold text-zinc-800 dark:text-zinc-200 flex items-center gap-1">
-            Sayfa Boyutlandırma ve İşleme
+            {$t("Sayfa Boyutlandırma ve İşleme")}
           </legend>
 
-          <!-- Tab group [Boyut] [Poster] [Çoklu] [Kitapçık] -->
+          <!-- Tab group [Boyut] [Çoklu] -->
           <div class="flex rounded border border-zinc-300 bg-zinc-100 p-0.5 dark:border-zinc-700 dark:bg-zinc-800 w-fit">
-            {#each [["size", "Boyut"], ["multiple", "Çoklu (N-Up)"], ["poster", "Poster"], ["booklet", "Kitapçık"]] as [tab, label]}
+            {#each LAYOUT_TABS as [tab, label]}
               <button
                 class="rounded px-3 py-1 font-medium transition-all {activeTab === tab ? 'bg-white shadow-xs dark:bg-zinc-700 text-zinc-900 dark:text-white font-bold' : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900'}"
-                on:click={() => (activeTab = tab as any)}
+                on:click={() => (activeTab = tab)}
               >
-                {label}
+                {$t(label)}
               </button>
             {/each}
           </div>
@@ -491,20 +575,20 @@
             <div class="grid grid-cols-2 gap-2 pt-1">
               <label class="flex items-center gap-1.5 cursor-pointer">
                 <input type="radio" bind:group={sizingMode} value="fit" class="accent-indigo-600" />
-                <span>Sayfaya sığdır (Önerilen)</span>
+                <span>{$t("Sayfaya sığdır (Önerilen)")}</span>
               </label>
               <label class="flex items-center gap-1.5 cursor-pointer">
                 <input type="radio" bind:group={sizingMode} value="actual" class="accent-indigo-600" />
-                <span>Gerçek boyut (%100)</span>
+                <span>{$t("Gerçek boyut (%100)")}</span>
               </label>
               <label class="flex items-center gap-1.5 cursor-pointer">
                 <input type="radio" bind:group={sizingMode} value="shrink" class="accent-indigo-600" />
-                <span>Büyük sayfaları daralt</span>
+                <span>{$t("Büyük sayfaları daralt")}</span>
               </label>
               <div class="flex items-center gap-1.5">
                 <label class="flex items-center gap-1.5 cursor-pointer">
                   <input type="radio" bind:group={sizingMode} value="custom" class="accent-indigo-600" />
-                  <span>Özel Ölçek:</span>
+                  <span>{$t("Özel Ölçek:")}</span>
                 </label>
                 <input
                   type="number"
@@ -523,92 +607,64 @@
           {#if activeTab === "multiple"}
             <div class="grid grid-cols-2 gap-3 pt-1 bg-zinc-50 dark:bg-zinc-800/40 p-2.5 rounded border border-zinc-200 dark:border-zinc-700">
               <div class="flex items-center gap-2">
-                <span class="font-medium text-zinc-700 dark:text-zinc-300">Yaprak başına:</span>
+                <span class="font-medium text-zinc-700 dark:text-zinc-300">{$t("Yaprak başına:")}</span>
                 <select
                   bind:value={pagesPerSheet}
                   class="rounded border border-zinc-300 bg-white px-2 py-1 text-xs dark:border-zinc-600 dark:bg-zinc-800"
                 >
-                  <option value={2}>2 sayfa (1x2)</option>
-                  <option value={4}>4 sayfa (2x2)</option>
-                  <option value={6}>6 sayfa (2x3)</option>
+                  <option value={2}>{$t("2 sayfa (1x2)")}</option>
+                  <option value={4}>{$t("4 sayfa (2x2)")}</option>
+                  <option value={6}>{$t("6 sayfa (2x3)")}</option>
                 </select>
               </div>
 
               <div class="flex items-center gap-2">
-                <span class="font-medium text-zinc-700 dark:text-zinc-300">Sıralama:</span>
+                <span class="font-medium text-zinc-700 dark:text-zinc-300">{$t("Sıralama:")}</span>
                 <select
                   bind:value={pageOrder}
                   class="rounded border border-zinc-300 bg-white px-2 py-1 text-xs dark:border-zinc-600 dark:bg-zinc-800"
                 >
-                  <option value="horizontal">Yatay (Soldan Sağa)</option>
-                  <option value="vertical">Dikey (Yukarıdan Aşağı)</option>
+                  <option value="horizontal">{$t("Yatay (Soldan Sağa)")}</option>
+                  <option value="vertical">{$t("Dikey (Yukarıdan Aşağı)")}</option>
                 </select>
               </div>
 
               <label class="col-span-2 flex items-center gap-1.5 cursor-pointer pt-1">
                 <input type="checkbox" bind:checked={printPageBorders} class="rounded accent-indigo-600" />
-                <span>Sayfa kenarlıkları çiz (Kutucuklu ayrım)</span>
+                <span>{$t("Sayfa kenarlıkları çiz (Kutucuklu ayrım)")}</span>
               </label>
-            </div>
-          {/if}
-
-          <!-- Poster Tab -->
-          {#if activeTab === "poster"}
-            <div class="flex items-center gap-4 pt-1 bg-zinc-50 dark:bg-zinc-800/40 p-2.5 rounded border border-zinc-200 dark:border-zinc-700">
-              <div class="flex items-center gap-1.5">
-                <span>Döşeme Ölçeği:</span>
-                <input type="number" value="100" class="w-14 rounded border border-zinc-300 px-1 py-0.5 text-center text-xs dark:border-zinc-600 dark:bg-zinc-800 font-bold" />
-                <span>%</span>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <span>Çakışma:</span>
-                <input type="number" value="5" class="w-12 rounded border border-zinc-300 px-1 py-0.5 text-center text-xs dark:border-zinc-600 dark:bg-zinc-800 font-bold" />
-                <span>mm</span>
-              </div>
-            </div>
-          {/if}
-
-          <!-- Booklet Tab -->
-          {#if activeTab === "booklet"}
-            <div class="flex items-center gap-4 pt-1 bg-zinc-50 dark:bg-zinc-800/40 p-2.5 rounded border border-zinc-200 dark:border-zinc-700">
-              <span class="font-medium">Kitapçık Alt Kümesi:</span>
-              <select class="rounded border border-zinc-300 bg-white px-2 py-1 text-xs dark:border-zinc-600 dark:bg-zinc-800">
-                <option>Her iki taraf</option>
-                <option>Yalnızca ön taraf</option>
-                <option>Yalnızca arka taraf</option>
-              </select>
             </div>
           {/if}
 
           <!-- Yönlendirme (Otomatik / Dikey / Yatay) -->
           <div class="flex items-center gap-4 pt-2 border-t border-zinc-100 dark:border-zinc-700/60">
-            <span class="font-medium text-zinc-700 dark:text-zinc-300">Yönlendirme:</span>
+            <span class="font-medium text-zinc-700 dark:text-zinc-300">{$t("Yönlendirme:")}</span>
             <label class="flex items-center gap-1.5 cursor-pointer">
               <input type="radio" bind:group={orientation} value="auto" class="accent-indigo-600" />
-              <span>Otomatik</span>
+              <span>{$t("Otomatik")}</span>
             </label>
             <label class="flex items-center gap-1.5 cursor-pointer">
               <input type="radio" bind:group={orientation} value="portrait" class="accent-indigo-600" />
-              <span>Dikey</span>
+              <span>{$t("Dikey")}</span>
             </label>
             <label class="flex items-center gap-1.5 cursor-pointer">
               <input type="radio" bind:group={orientation} value="landscape" class="accent-indigo-600" />
-              <span>Yatay</span>
+              <span>{$t("Yatay")}</span>
             </label>
           </div>
         </fieldset>
 
         <!-- Açıklamalar & İşaretleyiciler -->
         <fieldset class="rounded-lg border border-zinc-300 bg-white p-3 dark:border-zinc-700 dark:bg-zinc-800/60 shadow-2xs">
-          <legend class="px-1 font-semibold text-zinc-800 dark:text-zinc-200">Açıklamalar & İşaretleyiciler</legend>
+          <legend class="px-1 font-semibold text-zinc-800 dark:text-zinc-200">{$t("Açıklamalar & İşaretleyiciler")}</legend>
           <div class="flex items-center justify-between gap-2 mt-1">
             <select
               bind:value={commentsMode}
               class="flex-1 rounded border border-zinc-300 bg-white px-2 py-1 text-xs dark:border-zinc-600 dark:bg-zinc-800 font-medium"
             >
-              <option value="doc_and_marks">Belge ve Tüm İşaretleyiciler (Çizim, Sansür, İmza)</option>
-              <option value="doc_only">Yalnızca Orijinal Belge (Çizimleri Gizle)</option>
-              <option value="marks_only">Yalnızca İşaretleyiciler</option>
+              <option value="doc_and_marks">{$t("Belge ve Tüm İşaretleyiciler (Çizim, Sansür, İmza)")}</option>
+              <option value="doc_only">{$t("Yalnızca Orijinal Belge (Çizimleri Gizle)")}</option>
+              <option value="marks_only">{$t("Yalnızca İşaretleyiciler")}</option>
             </select>
           </div>
         </fieldset>
@@ -619,17 +675,19 @@
         <div class="flex w-full items-center justify-between text-xs text-zinc-600 dark:text-zinc-400 pb-2">
           <span>
             {#if activeTab === 'multiple'}
-              Çoklu: {pagesPerSheet} Sayfa / Yaprak
+              {$t("Çoklu: {n} Sayfa / Yaprak", { n: pagesPerSheet })}
             {:else if sizingMode === 'custom'}
-              Ölçek: %{customScale}
+              {$t("Ölçek: %{scale}", { scale: customScale })}
             {:else if sizingMode === 'actual'}
-              Ölçek: %100 (Gerçek)
+              {$t("Ölçek: %100 (Gerçek)")}
+            {:else if sizingMode === 'shrink'}
+              {$t("Büyük sayfaları daralt")}
             {:else}
-              Ölçek: Sayfaya Sığdır
+              {$t("Ölçek: Sayfaya Sığdır")}
             {/if}
           </span>
           <span class="font-medium text-zinc-800 dark:text-zinc-200">
-            {paperDimensions[paperSize]?.label || "A4"} ({orientation === 'landscape' ? 'Yatay' : 'Dikey'})
+            {$t(paperDimensions[paperSize]?.label || "A4")} ({currentDetectedLandscape ? $t('Yatay') : $t('Dikey')})
           </span>
         </div>
 
@@ -638,11 +696,11 @@
           <canvas
             bind:this={previewCanvas}
             class="max-h-[340px] max-w-full object-contain rounded shadow-md border border-zinc-300 bg-white dark:border-zinc-600 transition-all duration-200"
-            style="{isGrayscale ? 'filter: grayscale(100%);' : ''} {saveInk ? 'filter: contrast(85%) brightness(105%);' : ''}"
+            style={isGrayscale ? "filter: grayscale(100%);" : ""}
           ></canvas>
           {#if isRenderingPreview}
             <div class="absolute inset-0 flex items-center justify-center bg-white/50 dark:bg-zinc-900/50 backdrop-blur-2xs">
-              <span class="text-xs font-semibold text-zinc-700 dark:text-zinc-200">Baskı önizlemesi hazırlanıyor...</span>
+              <span class="text-xs font-semibold text-zinc-700 dark:text-zinc-200">{$t("Baskı önizlemesi hazırlanıyor...")}</span>
             </div>
           {/if}
         </div>
@@ -651,21 +709,21 @@
         <div class="flex items-center justify-between w-full pt-3 mt-2 border-t border-zinc-200 dark:border-zinc-700">
           <button
             class="rounded border border-zinc-300 p-1 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-600 dark:hover:bg-zinc-700"
-            disabled={previewTargetIndex <= 0}
-            on:click={() => (previewTargetIndex = Math.max(0, previewTargetIndex - 1))}
-            title="Önceki Sayfa"
+            disabled={previewSheet <= 0}
+            on:click={() => (previewTargetIndex = (previewSheet - 1) * pagesOnSheet)}
+            title={$t("Önceki Sayfa")}
           >
             <ChevronLeft size={16} />
           </button>
           <span class="text-xs font-medium text-zinc-700 dark:text-zinc-300 text-center">
-            Baskı Sayfası: <strong>{currentPreviewPageNum}</strong>
-            <span class="text-zinc-400">({previewTargetIndex + 1} / {targetPages.length})</span>
+            {$t("Baskı Sayfası:")} <strong>{currentPreviewPageNum}</strong>
+            <span class="text-zinc-400">({Math.min(previewSheet + 1, totalSheets)} / {totalSheets})</span>
           </span>
           <button
             class="rounded border border-zinc-300 p-1 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-600 dark:hover:bg-zinc-700"
-            disabled={previewTargetIndex >= targetPages.length - 1}
-            on:click={() => (previewTargetIndex = Math.min(targetPages.length - 1, previewTargetIndex + 1))}
-            title="Sonraki Sayfa"
+            disabled={previewSheet >= totalSheets - 1}
+            on:click={() => (previewTargetIndex = (previewSheet + 1) * pagesOnSheet)}
+            title={$t("Sonraki Sayfa")}
           >
             <ChevronRight size={16} />
           </button>
@@ -678,17 +736,21 @@
       <button
         class="rounded-lg bg-indigo-600 hover:bg-indigo-700 px-5 py-1.5 text-xs font-bold text-white shadow transition-all active:scale-95 disabled:opacity-50 flex items-center gap-1.5"
         on:click={handlePrint}
-        disabled={isPrinting}
+        disabled={isPrinting || targetPages.length === 0}
       >
         <Printer size={14} />
-        {isPrinting ? "Yazıcıya Gönderiliyor..." : "Yazdır"}
+        {#if isPrinting}
+          {$t("Yazıcıya Gönderiliyor...")}{printProgress ? ` ${printProgress.done}/${printProgress.total}` : ""}
+        {:else}
+          {$t("Yazdır")}
+        {/if}
       </button>
       <button
         class="rounded-lg border border-zinc-300 bg-white hover:bg-zinc-100 px-4 py-1.5 text-xs font-semibold text-zinc-700 dark:border-zinc-600 dark:bg-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-600 transition-colors"
         on:click={onClose}
         disabled={isPrinting}
       >
-        İptal
+        {$t("İptal")}
       </button>
     </div>
   </div>

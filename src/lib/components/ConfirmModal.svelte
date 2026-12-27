@@ -1,10 +1,11 @@
 <script lang="ts">
   import { AlertTriangle, X } from "@lucide/svelte";
+  import { msg, t } from "../i18n";
 
-  export let title = "Değişiklikleri Kaydetmek İstiyor musunuz?";
-  export let message = "Bu belgede kaydedilmemiş düzenlemeler var. Kaydetmeden çıkmak istediğinizden emin misiniz?";
-  export let confirmLabel = "Kaydetmeden Çık";
-  export let cancelLabel = "Vazgeç";
+  export let title: string = msg("Değişiklikleri Kaydetmek İstiyor musunuz?");
+  export let message: string = msg("Bu belgede kaydedilmemiş düzenlemeler var. Kaydetmeden çıkmak istediğinizden emin misiniz?");
+  export let confirmLabel: string = msg("Kaydetmeden Çık");
+  export let cancelLabel: string = msg("Vazgeç");
   export let onConfirm: () => void;
   export let onCancel: () => void;
 </script>
@@ -17,8 +18,8 @@
         <AlertTriangle size={20} />
       </div>
       <div class="flex-1">
-        <h3 class="text-base font-bold text-zinc-900 dark:text-zinc-100">{title}</h3>
-        <p class="mt-1 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">{message}</p>
+        <h3 class="text-base font-bold text-zinc-900 dark:text-zinc-100">{$t(title)}</h3>
+        <p class="mt-1 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">{$t(message)}</p>
       </div>
       <button class="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800" on:click={onCancel}>
         <X size={16} />
@@ -30,13 +31,13 @@
         class="rounded-xl border border-zinc-200 px-4 py-2 text-xs font-semibold text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
         on:click={onCancel}
       >
-        {cancelLabel}
+        {$t(cancelLabel)}
       </button>
       <button
         class="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 shadow-sm"
         on:click={onConfirm}
       >
-        {confirmLabel}
+        {$t(confirmLabel)}
       </button>
     </div>
   </div>

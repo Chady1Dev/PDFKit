@@ -1,12 +1,15 @@
-<script lang="ts">
-  import { onDestroy } from "svelte";
-  import PageThumbnail from "./PageThumbnail.svelte";
-
+<script lang="ts" context="module">
   export interface GridItem {
     key: string;
     page: number;
     rotation: number;
   }
+</script>
+
+<script lang="ts">
+  import { onDestroy } from "svelte";
+  import PageThumbnail from "./PageThumbnail.svelte";
+  import { t } from "../i18n";
 
   export let items: GridItem[] = [];
   export let renderPage: (page: number, scale: number) => Promise<HTMLCanvasElement>;
@@ -27,7 +30,11 @@
   export let itemHeight = 200;
   export let gap = 14;
 
+  /** Padding on both sides (p-3), which `clientWidth` includes. */
+  const PADDING = 24;
+
   let container: HTMLDivElement;
+  let grid: HTMLDivElement;
   let viewWidth = 800;
   let viewHeight = 500;
   let scrollTop = 0;
@@ -43,9 +50,10 @@
   let scrollAnimId: number | null = null;
   let wasDragging = false;
 
-  $: actualWidth = Math.min(itemWidth, Math.max(160, viewWidth - gap * 2));
+  $: contentWidth = viewWidth - PADDING;
+  $: actualWidth = Math.min(itemWidth, Math.max(160, contentWidth - gap * 2));
   $: actualHeight = Math.round(actualWidth * (itemHeight / itemWidth));
-  $: cols = Math.max(1, Math.floor((viewWidth + gap) / (actualWidth + gap)));
+  $: cols = Math.max(1, Math.floor((contentWidth + gap) / (actualWidth + gap)));
   $: rows = Math.ceil(items.length / cols);
   $: totalHeight = rows * (actualHeight + gap);
   $: firstRow = Math.max(0, Math.floor(scrollTop / (actualHeight + gap)) - 2);
@@ -108,12 +116,11 @@
   function updateDragTargetAndScroll(clientX: number, clientY: number) {
     if (!container) return;
     const rect = container.getBoundingClientRect();
-    const padding = 12;
-    const relX = clientX - rect.left - padding;
-    const relY = clientY - rect.top - padding;
+    const origin = grid.getBoundingClientRect();
+    const relY = clientY - rect.top;
 
-    const col = Math.min(cols - 1, Math.max(0, Math.floor(relX / (actualWidth + gap))));
-    const row = Math.max(0, Math.floor((relY + container.scrollTop) / (actualHeight + gap)));
+    const col = Math.min(cols - 1, Math.max(0, Math.floor((clientX - origin.left) / (actualWidth + gap))));
+    const row = Math.max(0, Math.floor((clientY - origin.top) / (actualHeight + gap)));
     const target = Math.min(items.length - 1, Math.max(0, row * cols + col));
     dragOverIndex = target;
 
@@ -204,8 +211,8 @@
     </span>
     <span>
       {activeDragIndices.length > 1
-        ? `${activeDragIndices.length} Sayfa Taşınıyor (Sıralı)`
-        : `Sayfa ${items[activeDragIndices[0]]?.page ?? ""} Taşınıyor`}
+        ? $t("{n} Sayfa Taşınıyor (Sıralı)", { n: activeDragIndices.length })
+        : $t("Sayfa {page} Taşınıyor", { page: items[activeDragIndices[0]]?.page ?? "" })}
     </span>
   </div>
 {/if}
@@ -217,7 +224,7 @@
   class="min-h-0 flex-1 overflow-y-auto rounded-xl border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950 select-none"
   on:scroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
 >
-  <div class="relative mx-auto" style="height: {totalHeight}px; width: {cols * (actualWidth + gap) - gap}px;">
+  <div bind:this={grid} class="relative mx-auto" style="height: {totalHeight}px; width: {cols * (actualWidth + gap) - gap}px;">
     {#each visible as { item, index } (item.key)}
       {@const isDragged = isDragging && activeDragIndices.includes(index)}
       {@const isTarget = isDragging && dragOverIndex === index && !isDragged}

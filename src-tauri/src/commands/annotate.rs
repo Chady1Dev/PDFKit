@@ -1,23 +1,85 @@
+use crate::commands::redaction::{drop_unused_entries, purge_pages};
 use crate::error::PdfError;
-use crate::pdfutil::{ensure_helvetica, escape_pdf_text, media_box};
+use crate::fonts::{embed_unicode_font, system_font, TrueTypeInfo};
+use crate::ipc::Frame;
+use crate::load::{load_pdf, load_pdf_bytes};
+use crate::pdfutil::{
+    add_page_resource, append_isolated_content, concat, ensure_helvetica, escape_pdf_text,
+    helvetica_font, media_box, page_content_refs, page_resources, prune_unreachable, Matrix, PageView,
+    PDFKIT_FONT_NAME,
+};
 use crate::types::OpResult;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use lopdf::content::{Content, Operation};
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+use lopdf::{Dictionary, Document, Encoding, Object, ObjectId, Stream};
 use serde::Deserialize;
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufWriter, ErrorKind, Write};
+use std::ops::Deref;
 use std::path::Path;
+use tauri::ipc::{Request, Response};
 
-#[derive(Debug, Deserialize)]
+/// One layer to put on a page. Coordinates refer to the page as displayed
+/// (CropBox, turned by `/Rotate`), in points.
+#[derive(Debug, Default, Deserialize)]
 pub struct PageOverlay {
     pub page: u32,
+    /// Picture of the layer; may be empty when only `texts` are drawn.
+    /// Travels as a blob, not in the metadata.
+    #[serde(skip)]
     pub png_data: Vec<u8>,
+    /// Redaction: the picture replaces the page and everything it contained.
     #[serde(default)]
     pub replace_page_content: bool,
+    /// `[x, y, width, height]` of the picture, origin bottom-left, y up.
+    /// The whole displayed page when absent.
+    #[serde(default)]
     pub bbox: Option<[f64; 4]>,
+    /// Real, selectable text drawn on top of the picture.
+    #[serde(default)]
+    pub texts: Vec<OverlayText>,
 }
 
+/// Text written with an embedded font instead of being rasterized.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OverlayText {
+    /// May contain line breaks.
+    pub text: String,
+    /// Left edge of the text box.
+    pub x: f64,
+    /// Top edge of the text box, measured DOWN from the top of the page.
+    pub y: f64,
+    pub font_size: f64,
+    /// `#rrggbb`
+    #[serde(default)]
+    pub color: String,
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+    /// Line spacing as a multiple of `font_size` (default 1.2).
+    #[serde(default)]
+    pub line_height: Option<f64>,
+}
+
+fn default_opacity() -> f64 {
+    1.0
+}
+
+/// Resource names of PDFKit's own additions. The Unicode font must not be
+/// called `PK_Font`: that name marks page numbers.
+const UNICODE_FONT_NAME: &str = "PK_Uni";
+const GRAPHICS_STATE_NAME: &str = "PK_GS";
+const OVERLAY_IMAGE_NAME: &str = "ImOvl";
+const REDACTION_IMAGE_NAME: &str = "PK_Redact";
+/// Entries of an overlay stream: the page the annotations were made on, and
+/// how that page was shown. See [`sync_editor_data`].
+const OVERLAY_PAGE: &str = "PDFKit_Page";
+const OVERLAY_VIEW: &str = "PDFKit_View";
+const DEFAULT_LINE_HEIGHT: f64 = 1.2;
+
+const FILE_IN_USE: &str =
+    "Dosya başka bir programda açık (!). Lütfen dosyayı diğer programda kapatın veya 'Farklı Kaydet' ile kaydedin.";
 
 #[derive(Debug, serde::Serialize)]
 pub struct EditorLoadResult {
@@ -59,43 +121,54 @@ impl WatermarkZones {
     }
 }
 
+/// Runs `work` on a frame request, off the IPC thread.
+async fn with_frame<T, F>(request: Request<'_>, work: F) -> Result<T, PdfError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Frame) -> Result<T, PdfError> + Send + 'static,
+{
+    let frame = Frame::from_request(&request)?;
+    tauri::async_runtime::spawn_blocking(move || work(&frame))
+        .await
+        .map_err(|e| PdfError::TaskJoin(e.to_string()))?
+}
+
 /// Applies transparent PNG overlays (drawings, text, annotations, signatures)
 /// to the respective pages in the PDF document, and embeds editable editor metadata.
 #[tauri::command]
-pub async fn stamp_page_overlays(
+pub async fn stamp_page_overlays(request: Request<'_>) -> Result<OpResult, PdfError> {
+    with_frame(request, stamp_frame).await
+}
+
+#[derive(Debug, Deserialize)]
+struct StampMeta {
     input: String,
     output: String,
     overlays: Vec<PageOverlay>,
     editor_data: Option<String>,
-    input_bytes: Option<Vec<u8>>,
-) -> Result<OpResult, PdfError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        apply_overlays(
-            Path::new(&input),
-            input_bytes.as_deref(),
-            Path::new(&output),
-            overlays,
-            editor_data,
-        )
-    })
-    .await
-    .map_err(|e| PdfError::TaskJoin(e.to_string()))?
 }
 
-/// Reads embedded editable annotation metadata and returns clean background PDF bytes.
-#[tauri::command]
-pub async fn load_editor_document(path: String) -> Result<EditorLoadResult, PdfError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        read_editor_document(Path::new(&path))
-    })
-    .await
-    .map_err(|e| PdfError::TaskJoin(e.to_string()))?
+/// Blobs: the PNG of every overlay in order (empty if it has none), then
+/// optionally the document itself, which replaces the file at `input`.
+pub fn stamp_frame(frame: &Frame) -> Result<OpResult, PdfError> {
+    let mut meta: StampMeta = frame.meta()?;
+    let (pictures, document) = frame.blobs_and_optional(meta.overlays.len())?;
+    for (overlay, png) in meta.overlays.iter_mut().zip(pictures) {
+        overlay.png_data = png.to_vec();
+    }
+    apply_overlays(
+        Path::new(&meta.input),
+        document,
+        Path::new(&meta.output),
+        meta.overlays,
+        meta.editor_data,
+    )
 }
 
 /// Adds a diagonal text watermark to every page.
 ///
-/// Rendered with the base-14 Helvetica font (no font embedding needed) and
-/// a graphics-state opacity, centered on each page's MediaBox at 45°.
+/// Written with an embedded subset of a system font, so Turkish letters are
+/// kept, and centered on the displayed page at 45°.
 #[tauri::command]
 pub async fn add_watermark(
     input: String,
@@ -105,9 +178,7 @@ pub async fn add_watermark(
     opacity: f64,
 ) -> Result<OpResult, PdfError> {
     tauri::async_runtime::spawn_blocking(move || {
-        annotate(Path::new(&input), Path::new(&output), |doc, page_id, _index, _total| {
-            watermark_stream(doc, page_id, &text, font_size, opacity)
-        })
+        apply_watermark(Path::new(&input), Path::new(&output), &text, font_size, opacity, system_font())
     })
     .await
     .map_err(|e| PdfError::TaskJoin(e.to_string()))?
@@ -147,59 +218,70 @@ pub async fn remove_watermark(
 
 /// Removes watermarks and stamps directly in-memory, returning the cleaned PDF bytes.
 #[tauri::command]
-pub async fn remove_watermark_bytes(
+pub async fn remove_watermark_bytes(request: Request<'_>) -> Result<Response, PdfError> {
+    with_frame(request, |frame| clean_watermark_frame(frame).map(Response::new)).await
+}
+
+#[derive(Debug, Deserialize)]
+struct CleanWatermarkMeta {
     input: Option<String>,
-    pdf_bytes: Option<Vec<u8>>,
     target_text: Option<String>,
     zones: Option<WatermarkZones>,
-) -> Result<Vec<u8>, PdfError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut doc = if let Some(bytes) = pdf_bytes {
-            Document::load_mem(&bytes)?
-        } else if let Some(path_str) = input {
-            Document::load(Path::new(&path_str))?
-        } else {
-            return Err(PdfError::Custom("Girdi PDF dosyası veya verisi belirtilmedi".into()));
-        };
+}
 
-        if doc.is_encrypted() {
-            return Err(PdfError::Encrypted);
+/// Blob: optionally the document itself, which replaces the file at `input`.
+pub fn clean_watermark_frame(frame: &Frame) -> Result<Vec<u8>, PdfError> {
+    let meta: CleanWatermarkMeta = frame.meta()?;
+    let (_, document) = frame.blobs_and_optional(0)?;
+    let mut doc = match (document, &meta.input) {
+        (Some(bytes), _) => load_pdf_bytes(bytes, None)?,
+        (None, Some(path)) => load_pdf(Path::new(path))?,
+        (None, None) => {
+            return Err(PdfError::Custom("Girdi PDF dosyası veya verisi belirtilmedi".into()))
         }
+    };
+    if doc.is_encrypted() {
+        return Err(PdfError::Encrypted);
+    }
 
-        clean_doc_watermarks(&mut doc, target_text.as_deref(), zones.as_ref())?;
+    // The editor draws the saved annotations itself; left in the page they
+    // would show twice and stay behind when one is moved or deleted.
+    strip_pdfkit_overlays(&mut doc);
+    clean_doc_watermarks(&mut doc, meta.target_text.as_deref(), meta.zones.as_ref())?;
 
-        let mut out = Vec::new();
-        doc.save_to(&mut out)?;
-        Ok(out)
-    })
-    .await
-    .map_err(|e| PdfError::TaskJoin(e.to_string()))?
+    let mut out = Vec::new();
+    doc.save_to(&mut out)?;
+    Ok(out)
 }
 
 /// Directly writes PDF bytes to disk safely.
 #[tauri::command]
-pub async fn write_pdf_bytes(path: String, data: Vec<u8>) -> Result<OpResult, PdfError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let p = Path::new(&path);
-        crate::pdfutil::validate_output_path(p, &["pdf"])?;
+pub async fn write_pdf_bytes(request: Request<'_>) -> Result<OpResult, PdfError> {
+    with_frame(request, write_pdf_frame).await
+}
 
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(p, &data)?;
-        let total_size_bytes = data.len() as u64;
-        let total_pages = match Document::load_mem(&data) {
-            Ok(d) => d.get_pages().len() as u32,
-            Err(_) => 0,
-        };
-        Ok(OpResult {
-            outputs: vec![path],
-            total_pages,
-            total_size_bytes,
-        })
+#[derive(Debug, Deserialize)]
+struct WritePdfMeta {
+    path: String,
+}
+
+/// Blob: the document.
+pub fn write_pdf_frame(frame: &Frame) -> Result<OpResult, PdfError> {
+    let WritePdfMeta { path } = frame.meta()?;
+    let data = frame.blob(0)?;
+    let target = Path::new(&path);
+    crate::pdfutil::validate_output_path(target, &["pdf"])?;
+
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    replace_file(target, |file| Ok(file.write_all(data)?))?;
+    let total_pages = Document::load_mem(data).map_or(0, |doc| doc.get_pages().len() as u32);
+    Ok(OpResult {
+        outputs: vec![path],
+        total_pages,
+        total_size_bytes: data.len() as u64,
     })
-    .await
-    .map_err(|e| PdfError::TaskJoin(e.to_string()))?
 }
 
 /// Cleans watermark content, Form XObjects, and metadata from an open Document.
@@ -236,7 +318,9 @@ pub fn clean_doc_watermarks(
         clean_page_watermarks(doc, *page_id, clean_target, active_zones)?;
     }
 
-    doc.prune_objects();
+    // Font and opacity entries of a removed PDFKit watermark
+    drop_unused_entries(doc, &page_ids, &[UNICODE_FONT_NAME, GRAPHICS_STATE_NAME]);
+    prune_unreachable(doc);
     doc.compress();
     Ok(page_count)
 }
@@ -248,7 +332,7 @@ pub fn remove_watermark_doc(
     zones: Option<&WatermarkZones>,
 ) -> Result<OpResult, PdfError> {
     crate::pdfutil::validate_output_path(output, &["pdf"])?;
-    let mut doc = Document::load(input)?;
+    let mut doc = load_pdf(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);
     }
@@ -411,6 +495,92 @@ fn contains_target_text(s: &str, target: &str) -> bool {
     let s_norm = s_lower.replace('ı', "i");
     let t_norm = target_lower.replace('ı', "i");
     s_norm.contains(&t_norm)
+}
+
+/// A content operation together with the text it shows when that text is only
+/// readable through the font's ToUnicode map (composite fonts store glyph ids).
+///
+/// The decoded text is used for explicit user targets only. The keyword
+/// heuristics keep looking at raw strings, so automatic cleaning does not
+/// start to delete ordinary paragraphs of documents with embedded fonts.
+#[derive(Debug, Clone)]
+struct TextOp {
+    op: Operation,
+    decoded: Option<String>,
+}
+
+impl Deref for TextOp {
+    type Target = Operation;
+
+    fn deref(&self) -> &Operation {
+        &self.op
+    }
+}
+
+impl From<Operation> for TextOp {
+    fn from(op: Operation) -> Self {
+        Self { op, decoded: None }
+    }
+}
+
+/// Decodes glyph strings, tracking the current font across `q`/`Q`.
+struct GlyphDecoder<'a> {
+    fonts: HashMap<Vec<u8>, Encoding<'a>>,
+    current: Option<Vec<u8>>,
+    saved: Vec<Option<Vec<u8>>>,
+}
+
+impl<'a> GlyphDecoder<'a> {
+    /// Loads the composite fonts of a page.
+    fn for_page(doc: &'a Document, page_id: ObjectId) -> Self {
+        let mut fonts = HashMap::new();
+        let page_fonts = page_resources(doc, page_id).and_then(|res| res.child(doc, b"Font"));
+        for (name, value) in page_fonts.iter().filter_map(|loc| loc.get(doc)).flat_map(|d| d.iter()) {
+            let Some(font) = doc.dereference(value).ok().and_then(|(_, v)| v.as_dict().ok()) else {
+                continue;
+            };
+            let composite = font.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Type0");
+            if composite {
+                if let Ok(encoding @ Encoding::UnicodeMapEncoding(_)) = font.get_font_encoding(doc) {
+                    fonts.insert(name.clone(), encoding);
+                }
+            }
+        }
+        Self { fonts, current: None, saved: Vec::new() }
+    }
+
+    fn read(&mut self, op: Operation) -> TextOp {
+        match op.operator.as_str() {
+            "q" => self.saved.push(self.current.clone()),
+            "Q" => self.current = self.saved.pop().unwrap_or_default(),
+            "Tf" => {
+                self.current = op.operands.first().and_then(|v| v.as_name().ok()).map(<[u8]>::to_vec)
+            }
+            _ => {}
+        }
+        let encoding = self.current.as_ref().and_then(|name| self.fonts.get(name));
+        let decoded = encoding.and_then(|encoding| {
+            let shown = match op.operator.as_str() {
+                "Tj" | "'" | "TJ" => op.operands.first()?,
+                "\"" => op.operands.get(2)?,
+                _ => return None,
+            };
+            let strings: Vec<&[u8]> = match shown {
+                Object::Array(items) => items.iter().filter_map(|v| v.as_str().ok()).collect(),
+                value => value.as_str().into_iter().collect(),
+            };
+            let glyphs = strings.concat();
+            Document::decode_text(encoding, &glyphs).ok()
+        });
+        TextOp { op, decoded }
+    }
+}
+
+/// Whether text readable only through ToUnicode maps contains the target.
+fn decoded_text_matches(ops: &[TextOp], target: Option<&str>) -> bool {
+    let Some(target) = target else { return false };
+    let shown: Vec<&str> = ops.iter().filter_map(|op| op.decoded.as_deref()).collect();
+    contains_target_text(&shown.join(" "), target) || contains_target_text(&shown.concat(), target)
 }
 
 fn extract_text_from_op(op: &Operation) -> String {
@@ -631,7 +801,7 @@ fn should_remove_watermark_block(
 
 #[derive(Debug, Clone)]
 struct TextChunk {
-    ops: Vec<Operation>,
+    ops: Vec<TextOp>,
     is_diagonal: bool,
     y: Option<f64>,
     text: String,
@@ -833,7 +1003,7 @@ fn is_page_number_chunk(
 }
 
 fn clean_bt_block(
-    bt_ops: &[Operation],
+    bt_ops: &[TextOp],
     is_wm_context: bool,
     target: Option<&str>,
     y0: f64,
@@ -841,7 +1011,7 @@ fn clean_bt_block(
     zones: &WatermarkZones,
     current_cm_y: f64,
     clean_page_numbers: bool,
-) -> (Option<Vec<Operation>>, bool) {
+) -> (Option<Vec<TextOp>>, bool) {
     if bt_ops.len() < 2
         || bt_ops.first().map(|o| o.operator.as_str()) != Some("BT")
         || bt_ops.last().map(|o| o.operator.as_str()) != Some("ET")
@@ -849,10 +1019,10 @@ fn clean_bt_block(
         return (Some(bt_ops.to_vec()), false);
     }
 
-    let mut initial_setup_ops: Vec<Operation> = Vec::new();
+    let mut initial_setup_ops: Vec<TextOp> = Vec::new();
     let mut chunks: Vec<TextChunk> = Vec::new();
 
-    let mut cur_ops: Vec<Operation> = Vec::new();
+    let mut cur_ops: Vec<TextOp> = Vec::new();
     let mut cur_is_diag = false;
     let mut cur_y: Option<f64> = None;
     let mut cur_text = String::new();
@@ -972,7 +1142,8 @@ fn clean_bt_block(
             continue;
         }
 
-        let is_wm = is_chunk_watermark(is_wm_context, chunk.is_diagonal, &chunk.text, target);
+        let is_wm = is_chunk_watermark(is_wm_context, chunk.is_diagonal, &chunk.text, target)
+            || decoded_text_matches(&chunk.ops, target);
         if !is_wm {
             kept_chunks.push(chunk);
             continue;
@@ -993,24 +1164,25 @@ fn clean_bt_block(
     }
 
     let has_any_remaining_text = kept_chunks.iter().any(|c| c.has_text);
-    if !has_any_remaining_text {
+    if !any_removed {
+        // Also covers blocks without text: they may set the font for later ones.
+        (Some(bt_ops.to_vec()), false)
+    } else if !has_any_remaining_text {
         (None, true)
-    } else if any_removed {
+    } else {
         let mut new_ops = Vec::new();
-        new_ops.push(Operation::new("BT", vec![]));
+        new_ops.push(Operation::new("BT", vec![]).into());
         new_ops.extend(initial_setup_ops);
         for chunk in kept_chunks {
             new_ops.extend(chunk.ops);
         }
-        new_ops.push(Operation::new("ET", vec![]));
+        new_ops.push(Operation::new("ET", vec![]).into());
         (Some(new_ops), true)
-    } else {
-        (Some(bt_ops.to_vec()), false)
     }
 }
 
 fn is_block_watermark_context(
-    ops: &[Operation],
+    ops: &[TextOp],
     deleted_xobjects: &[Vec<u8>],
     target: Option<&str>,
 ) -> bool {
@@ -1086,7 +1258,7 @@ fn is_block_watermark_context(
     has_wm_marker || (has_diagonal && text_count > 0 && text_count <= 50) || (has_transparency && has_diagonal)
 }
 
-fn has_printable_content(ops: &[Operation]) -> bool {
+fn has_printable_content(ops: &[TextOp]) -> bool {
     for op in ops {
         match op.operator.as_str() {
             "Tj" | "TJ" | "'" | "\"" => return true,
@@ -1099,14 +1271,14 @@ fn has_printable_content(ops: &[Operation]) -> bool {
 }
 
 fn clean_operations(
-    ops: Vec<Operation>,
+    ops: Vec<TextOp>,
     deleted_xobjects: &[Vec<u8>],
     target: Option<&str>,
     y0: f64,
     height: f64,
     zones: &WatermarkZones,
     clean_page_numbers: bool,
-) -> (Vec<Operation>, bool) {
+) -> (Vec<TextOp>, bool) {
     let mut modified = false;
     let mut result = Vec::with_capacity(ops.len());
     let mut i = 0;
@@ -1134,7 +1306,7 @@ fn clean_operations(
                 let block_ops = &ops[i..=j];
                 let is_wm_context = is_block_watermark_context(block_ops, deleted_xobjects, target);
 
-                if is_wm_context || clean_page_numbers {
+                if is_wm_context || clean_page_numbers || decoded_text_matches(block_ops, target) {
                     let text_count = block_ops
                         .iter()
                         .filter(|o| matches!(o.operator.as_str(), "Tj" | "TJ" | "'" | "\""))
@@ -1582,24 +1754,33 @@ fn clean_page_watermarks(
 
     let mut deleted_streams: Vec<ObjectId> = Vec::new();
 
-    for stream_id in &stream_ids {
-        if let Ok(stream) = doc.get_object(*stream_id).and_then(|o| o.as_stream()) {
+    // Glyph strings only need decoding when there is a target to look for.
+    let parsed: Vec<(ObjectId, Vec<TextOp>)> = {
+        let mut decoder = target_text.map(|_| GlyphDecoder::for_page(doc, page_id));
+        let mut parsed = Vec::new();
+        for stream_id in &stream_ids {
+            let Ok(stream) = doc.get_object(*stream_id).and_then(|o| o.as_stream()) else { continue };
             let decompressed = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
+            let Ok(content) = Content::decode(&decompressed) else { continue };
+            let ops = content.operations.into_iter().map(|op| match decoder.as_mut() {
+                Some(decoder) => decoder.read(op),
+                None => op.into(),
+            });
+            parsed.push((*stream_id, ops.collect()));
+        }
+        parsed
+    };
 
-            if let Ok(content) = Content::decode(&decompressed) {
-                let (new_ops, modified) = clean_operations(content.operations, &deleted_xobjects, target_text, y0, height, zones, zones.bottom);
-                if modified {
-                    if new_ops.is_empty() && is_array_contents && stream_ids.len() > 1 {
-                        deleted_streams.push(*stream_id);
-                    } else if let Ok(stream_mut) = doc.get_object_mut(*stream_id).and_then(|o| o.as_stream_mut()) {
-                        let new_content = Content { operations: new_ops };
-                        if let Ok(encoded) = new_content.encode() {
-                            stream_mut.set_plain_content(encoded);
-                            let _ = stream_mut.compress();
-                        }
-                    }
-                }
-            }
+    for (stream_id, ops) in parsed {
+        let (new_ops, modified) =
+            clean_operations(ops, &deleted_xobjects, target_text, y0, height, zones, zones.bottom);
+        if !modified {
+            continue;
+        }
+        if new_ops.is_empty() && is_array_contents && stream_ids.len() > 1 {
+            deleted_streams.push(stream_id);
+        } else {
+            replace_stream_operations(doc, stream_id, new_ops);
         }
     }
 
@@ -1624,6 +1805,17 @@ fn clean_page_watermarks(
     }
 
     Ok(())
+}
+
+/// Stores edited operations back into their content stream.
+fn replace_stream_operations(doc: &mut Document, stream_id: ObjectId, ops: Vec<TextOp>) {
+    let operations = ops.into_iter().map(|op| op.op).collect::<Vec<_>>();
+    if let Ok(encoded) = (Content { operations }).encode() {
+        if let Ok(stream) = doc.get_object_mut(stream_id).and_then(|o| o.as_stream_mut()) {
+            stream.set_plain_content(encoded);
+            let _ = stream.compress();
+        }
+    }
 }
 
 pub fn clean_page_numbers(doc: &mut Document, page_id: ObjectId) -> Result<(), PdfError> {
@@ -1667,16 +1859,13 @@ pub fn clean_page_numbers(doc: &mut Document, page_id: ObjectId) -> Result<(), P
             let decompressed = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
 
             if let Ok(content) = Content::decode(&decompressed) {
-                let (new_ops, modified) = clean_operations(content.operations, &empty_xobjs, None, y0, height, &no_zones, true);
+                let ops = content.operations.into_iter().map(TextOp::from).collect();
+                let (new_ops, modified) = clean_operations(ops, &empty_xobjs, None, y0, height, &no_zones, true);
                 if modified {
                     if new_ops.is_empty() && is_array_contents && stream_ids.len() > 1 {
                         deleted_streams.push(*stream_id);
-                    } else if let Ok(stream_mut) = doc.get_object_mut(*stream_id).and_then(|o| o.as_stream_mut()) {
-                        let new_content = Content { operations: new_ops };
-                        if let Ok(encoded) = new_content.encode() {
-                            stream_mut.set_plain_content(encoded);
-                            let _ = stream_mut.compress();
-                        }
+                    } else {
+                        replace_stream_operations(doc, *stream_id, new_ops);
                     }
                 }
             }
@@ -1720,7 +1909,7 @@ pub fn apply_page_numbers(
     margin: f64,
 ) -> Result<OpResult, PdfError> {
     crate::pdfutil::validate_output_path(output, &["pdf"])?;
-    let mut doc = Document::load(input)?;
+    let mut doc = load_pdf(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);
     }
@@ -1771,19 +1960,18 @@ pub fn apply_page_numbers(
     Ok(result)
 }
 
-/// Shared scaffolding: load, stamp every page with the stream produced by
-/// `make_stream` (receives doc, page id, 1-based index and page count),
-/// save, report.
-fn annotate<F>(
+/// Stamps the watermark on every page. `font` is a parameter so the plain
+/// Helvetica fallback for systems without a usable font can be tested.
+fn apply_watermark(
     input: &Path,
     output: &Path,
-    mut make_stream: F,
-) -> Result<OpResult, PdfError>
-where
-    F: FnMut(&mut Document, lopdf::ObjectId, u32, u32) -> Result<Vec<u8>, PdfError>,
-{
+    text: &str,
+    font_size: f64,
+    opacity: f64,
+    font: Option<&TrueTypeInfo>,
+) -> Result<OpResult, PdfError> {
     crate::pdfutil::validate_output_path(output, &["pdf"])?;
-    let mut doc = Document::load(input)?;
+    let mut doc = load_pdf(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);
     }
@@ -1794,10 +1982,33 @@ where
     }
     let page_count = page_ids.len() as u32;
 
-    for (index, page_id) in page_ids.into_iter().enumerate() {
-        ensure_helvetica(&mut doc, page_id)?;
-        let stream = make_stream(&mut doc, page_id, index as u32 + 1, page_count)?;
-        doc.add_page_contents(page_id, stream)?;
+    let run = TextRun::new(&mut doc, font, text.chars())?;
+    let state_id = opacity_state(&mut doc, opacity);
+    for page_id in page_ids {
+        let font_name = run.register(&mut doc, page_id)?;
+        let state_name = add_page_resource(&mut doc, page_id, "ExtGState", GRAPHICS_STATE_NAME, state_id)?;
+
+        // Center of the text (half its width, half the capital height) on the
+        // center of the displayed page.
+        let view = PageView::of(&doc, page_id);
+        let (page_w, page_h) = view.size();
+        let (s, c) = 45f64.to_radians().sin_cos();
+        let (dx, dy) = (-run.width(text, font_size) / 2.0, -run.cap_height(font_size) / 2.0);
+        let placed = [
+            c,
+            s,
+            -s,
+            c,
+            page_w / 2.0 + dx * c - dy * s,
+            page_h / 2.0 + dx * s + dy * c,
+        ];
+        let content = format!(
+            "q\n/Artifact <</Type /Pagination /Subtype /Watermark>> BDC\n/{state_name} gs\n0.6 g\n\
+             BT /{font_name} {font_size:.1} Tf\n{matrix} Tm\n{show}\nET\nEMC\nQ\n",
+            matrix = matrix_operands(concat(placed, view.to_user_space()), 4),
+            show = run.show(text),
+        );
+        append_isolated_content(&mut doc, page_id, &Dictionary::new(), &content)?;
     }
 
     doc.compress();
@@ -1812,42 +2023,75 @@ where
     Ok(result)
 }
 
-fn watermark_stream(
-    doc: &mut Document,
-    page_id: lopdf::ObjectId,
-    text: &str,
-    font_size: f64,
-    opacity: f64,
-) -> Result<Vec<u8>, PdfError> {
-    let [x0, y0, x1, y1] = media_box(doc, page_id);
-    let (w, h) = (x1 - x0, y1 - y0);
-    let cx = x0 + w / 2.0;
-    let cy = y0 + h / 2.0;
+/// Font used for the text PDFKit writes: an embedded Unicode subset, or the
+/// base-14 Helvetica when no system font is available.
+struct TextRun<'a> {
+    font: Option<&'a TrueTypeInfo>,
+    object: ObjectId,
+}
 
-    // Graphics state for transparency.
-    let gs_id = doc.add_object(Dictionary::from_iter(vec![
-        ("ca", Object::Real(opacity.clamp(0.0, 1.0) as f32)),
-        ("CA", Object::Real(opacity.clamp(0.0, 1.0) as f32)),
-    ]));
-    doc.add_graphics_state(page_id, "GS1", gs_id)?;
+impl<'a> TextRun<'a> {
+    fn new(
+        doc: &mut Document,
+        font: Option<&'a TrueTypeInfo>,
+        chars: impl Iterator<Item = char>,
+    ) -> Result<Self, PdfError> {
+        let object = match font {
+            Some(font) => embed_unicode_font(doc, font, &chars.collect::<BTreeSet<char>>())?,
+            None => helvetica_font(doc),
+        };
+        Ok(Self { font, object })
+    }
 
-    // Rough Helvetica advance estimate (~0.5 em per char) to center the text.
-    let est_width = font_size * 0.5 * text.chars().count() as f64;
-    let angle = 45f64.to_radians();
-    let (c, s) = (angle.cos(), angle.sin());
+    /// Makes the font available on a page and returns its resource name.
+    fn register(&self, doc: &mut Document, page_id: ObjectId) -> Result<String, PdfError> {
+        let name = if self.font.is_some() { UNICODE_FONT_NAME } else { PDFKIT_FONT_NAME };
+        add_page_resource(doc, page_id, "Font", name, self.object)
+    }
 
-    Ok(format!(
-        "q\n/GS1 gs\n0.6 g\nBT /PK_Font {size:.1} Tf\n{c:.4} {s:.4} {ns:.4} {nc:.4} {tx:.1} {ty:.1} Tm\n({text}) Tj\nET\nQ\n",
-        size = font_size,
-        c = c,
-        s = s,
-        ns = -s,
-        nc = c,
-        tx = cx - est_width / 2.0,
-        ty = cy,
-        text = escape_pdf_text(text),
-    )
-    .into_bytes())
+    fn show(&self, text: &str) -> String {
+        match self.font {
+            Some(font) => font.show_text(text),
+            None => format!("({}) Tj", escape_pdf_text(text)),
+        }
+    }
+
+    fn width(&self, text: &str, font_size: f64) -> f64 {
+        match self.font {
+            Some(font) => font.text_width(text, font_size),
+            // Rough Helvetica advance estimate (~0.5 em per char)
+            None => font_size * 0.5 * text.chars().count() as f64,
+        }
+    }
+
+    fn cap_height(&self, font_size: f64) -> f64 {
+        self.font.map_or(font_size * 0.718, |font| font.cap_height(font_size))
+    }
+
+    /// Top of the text box to the first baseline (canvas "top" baseline).
+    fn baseline_offset(&self, font_size: f64) -> f64 {
+        self.font.map_or(font_size * 0.776, |font| font.baseline_offset(font_size))
+    }
+}
+
+/// Adds a graphics state with the given fill and stroke opacity.
+fn opacity_state(doc: &mut Document, opacity: f64) -> ObjectId {
+    let alpha = Object::Real(opacity.clamp(0.0, 1.0) as f32);
+    doc.add_object(Dictionary::from_iter(vec![("ca", alpha.clone()), ("CA", alpha)]))
+}
+
+/// Formats matrix operands; `decimals` applies to the scaling part.
+fn matrix_operands(matrix: Matrix, decimals: usize) -> String {
+    let mut out = String::new();
+    for value in &matrix[..4] {
+        if value.abs() < 1e-9 {
+            out.push_str("0 ");
+        } else {
+            out.push_str(&format!("{value:.decimals$} "));
+        }
+    }
+    out.push_str(&format!("{:.2} {:.2}", matrix[4], matrix[5]));
+    out
 }
 
 fn page_number_stream(
@@ -1882,37 +2126,29 @@ pub fn apply_overlays(
     editor_data: Option<String>,
 ) -> Result<OpResult, PdfError> {
     crate::pdfutil::validate_output_path(output, &["pdf"])?;
-    let is_in_place = input_bytes.is_none()
-        && (input == output
-            || std::fs::canonicalize(input).ok() == std::fs::canonicalize(output).ok());
-
     if overlays.is_empty() && editor_data.is_none() {
+        // Nothing to add: an exact copy.
+        let same_file = input == output
+            || std::fs::canonicalize(input).is_ok_and(|a| std::fs::canonicalize(output).is_ok_and(|b| a == b));
+        let mut total_pages = 0;
         if let Some(bytes) = input_bytes {
-            std::fs::write(output, bytes)?;
-            let total_pages = match Document::load_mem(bytes) {
-                Ok(d) => d.get_pages().len() as u32,
-                Err(_) => 0,
-            };
-            return Ok(OpResult {
-                outputs: vec![output.to_string_lossy().into_owned()],
-                total_pages,
-                total_size_bytes: std::fs::metadata(output)?.len(),
-            });
-        }
-        if !is_in_place {
-            std::fs::copy(input, output)?;
+            replace_file(output, |file| Ok(file.write_all(bytes)?))?;
+            total_pages = Document::load_mem(bytes).map_or(0, |doc| doc.get_pages().len() as u32);
+        } else if !same_file {
+            let mut source = std::fs::File::open(input)?;
+            replace_file(output, |file| Ok(std::io::copy(&mut source, file).map(|_| ())?))?;
         }
         return Ok(OpResult {
             outputs: vec![output.to_string_lossy().into_owned()],
-            total_pages: 0,
+            total_pages,
             total_size_bytes: std::fs::metadata(output)?.len(),
         });
     }
 
     let mut doc = if let Some(bytes) = input_bytes {
-        Document::load_mem(bytes)?
+        load_pdf_bytes(bytes, None)?
     } else {
-        Document::load(input)?
+        load_pdf(input)?
     };
 
     if doc.is_encrypted() {
@@ -1924,70 +2160,67 @@ pub fn apply_overlays(
 
     let page_map = doc.get_pages();
     let total_pages = page_map.len() as u32;
-    let mut created_stream_ids = Vec::new();
-    let mut has_redactions = false;
 
-    for (idx, overlay) in overlays.into_iter().enumerate() {
+    // Redactions first: the pages are emptied, and all data that belonged to
+    // them is deleted from the document, before anything new is drawn.
+    let mut redacted_pages = BTreeMap::new();
+    for overlay in overlays.iter().filter(|o| o.replace_page_content) {
+        // Never skip these silently: the user would believe the page is safe.
+        let Some(&page_id) = page_map.get(&overlay.page) else {
+            return Err(PdfError::PageOutOfBounds { page: overlay.page, page_count: total_pages });
+        };
+        if overlay.png_data.is_empty() {
+            return Err(PdfError::Custom(format!(
+                "Sayfa {} için sansür görüntüsü oluşturulamadı; dosya kaydedilmedi.",
+                overlay.page
+            )));
+        }
+        redacted_pages.insert(overlay.page, page_id);
+    }
+    let purge = if redacted_pages.is_empty() {
+        None
+    } else {
+        Some(purge_pages(&mut doc, &redacted_pages)?)
+    };
+    for overlay in overlays.iter().filter(|o| o.replace_page_content) {
+        let page_id = redacted_pages[&overlay.page];
+        let content = overlay_image_content(&mut doc, page_id, overlay, REDACTION_IMAGE_NAME)?;
+        // The flattened picture is the page now; it is not an editable overlay.
+        let stream_id = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+        doc.get_dictionary_mut(page_id)?.set("Contents", Object::Reference(stream_id));
+    }
+
+    let all_texts = || overlays.iter().flat_map(|o| &o.texts);
+    let run = if all_texts().next().is_some() {
+        let chars = all_texts().flat_map(|t| t.text.chars());
+        Some(TextRun::new(&mut doc, system_font(), chars)?)
+    } else {
+        None
+    };
+    let mut created_stream_ids = Vec::new();
+    for overlay in &overlays {
         let Some(&page_id) = page_map.get(&overlay.page) else {
             continue;
         };
-
-        if overlay.png_data.is_empty() {
-            continue;
+        let mut content = String::new();
+        if !overlay.replace_page_content && !overlay.png_data.is_empty() {
+            content.push_str(&overlay_image_content(&mut doc, page_id, overlay, OVERLAY_IMAGE_NAME)?);
         }
-
-        let img_id = build_rgba_image_xobject(&mut doc, &overlay.png_data)?;
-        let xobj_name = format!("ImOvl{}", idx);
-
-        doc.get_or_create_resources(page_id)?;
-        doc.add_xobject(page_id, xobj_name.as_bytes(), img_id)?;
-
-        let (x, y, w, h) = if let Some([bx, by, bw, bh]) = overlay.bbox {
-            (bx, by, bw, bh)
-        } else {
-            let [x0, y0, x1, y1] = media_box(&doc, page_id);
-            (x0, y0, x1 - x0, y1 - y0)
-        };
-
-        let content = format!(
-            "q\n{w:.2} 0 0 {h:.2} {x:.2} {y:.2} cm\n/{name} Do\nQ\n",
-            w = w,
-            h = h,
-            x = x,
-            y = y,
-            name = xobj_name
-        );
-
-        let mut stream_dict = Dictionary::new();
-        stream_dict.set("PDFKit_Overlay", Object::Boolean(true));
-        let stream = Stream::new(stream_dict, content.into_bytes());
-        let stream_id = doc.add_object(stream);
-
-        let page = doc.get_dictionary_mut(page_id)?;
-        if overlay.replace_page_content {
-            has_redactions = true;
-            // True physical redaction: replace Contents stream entirely with the flattened raster stream.
-            // All original vector text operators ((text) Tj / TJ) and glyph streams are permanently destroyed!
-            page.set("Contents", Object::Reference(stream_id));
-            // Remove any annotations/form fields/links so no hidden searchable text widgets remain
-            page.remove(b"Annots");
-        } else {
-            match page.get_mut(b"Contents") {
-                Ok(Object::Array(ref mut arr)) => {
-                    arr.push(Object::Reference(stream_id));
-                }
-                Ok(Object::Reference(existing)) => {
-                    let existing = *existing;
-                    page.set("Contents", Object::Array(vec![Object::Reference(existing), Object::Reference(stream_id)]));
-                }
-                _ => {
-                    page.set("Contents", Object::Array(vec![Object::Reference(stream_id)]));
-                }
-            }
-            created_stream_ids.push(stream_id);
+        if let Some(run) = &run {
+            content.push_str(&overlay_text_content(&mut doc, page_id, &overlay.texts, run)?);
+        }
+        if !content.is_empty() {
+            let overlay_dict = Dictionary::from_iter(vec![
+                ("PDFKit_Overlay", Object::Boolean(true)),
+                (OVERLAY_PAGE, Object::Integer(i64::from(overlay.page))),
+                (OVERLAY_VIEW, view_fingerprint(&doc, page_id)),
+            ]);
+            created_stream_ids.extend(append_isolated_content(&mut doc, page_id, &overlay_dict, &content)?);
         }
     }
 
+    // An empty object without any overlay means that no annotation is left.
+    let editor_data = editor_data.filter(|json| !created_stream_ids.is_empty() || json.trim() != "{}");
     if !created_stream_ids.is_empty() {
         let overlay_array = Object::Array(created_stream_ids.into_iter().map(Object::Reference).collect());
         doc.catalog_mut()?.set("PDFKit_OverlayStreams", overlay_array);
@@ -2001,47 +2234,11 @@ pub fn apply_overlays(
         cat.remove(b"PDFKit_EditorData");
     }
 
-    let target_save = if is_in_place {
-        let parent = output.parent().unwrap_or_else(|| Path::new("."));
-        let file_stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
-        parent.join(format!("{}.pdfkit_tmp_{}.pdf", file_stem, std::process::id()))
-    } else {
-        output.to_path_buf()
-    };
-
-    if has_redactions {
-        // Physical purge of all orphaned vector streams, text glyphs, and unreferenced resources
-        // ensuring zero remnant of redacted text remains in the document object table.
-        doc.trailer.remove(b"Info");
-        if let Ok(catalog) = doc.catalog_mut() {
-            catalog.remove(b"Metadata");
-        }
-        doc.prune_objects();
+    if let Some(purge) = purge {
+        purge.finish(&mut doc)?;
     }
 
-    doc.compress();
-    doc.save(&target_save)?;
-
-    if is_in_place {
-        // On Windows, rename can fail with os error 5 (Access Denied) if target exists or is locked.
-        let mut replace_ok = false;
-        if std::fs::rename(&target_save, output).is_ok() {
-            replace_ok = true;
-        } else if std::fs::remove_file(output).is_ok() && std::fs::rename(&target_save, output).is_ok() {
-            replace_ok = true;
-        } else if std::fs::copy(&target_save, output).is_ok() {
-            replace_ok = true;
-            let _ = std::fs::remove_file(&target_save);
-        }
-
-        if !replace_ok {
-            let _ = std::fs::remove_file(&target_save);
-            return Err(PdfError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Dosya başka bir programda açık (!). Lütfen dosyayı diğer programda kapatın veya 'Farklı Kaydet' ile kaydedin.",
-            )));
-        }
-    }
+    save_document(&mut doc, output)?;
 
     let result = OpResult {
         outputs: vec![output.to_string_lossy().into_owned()],
@@ -2052,37 +2249,257 @@ pub fn apply_overlays(
     Ok(result)
 }
 
+/// Compresses the document and puts it in the place of `output`.
+pub fn save_document(doc: &mut Document, output: &Path) -> Result<(), PdfError> {
+    doc.compress();
+    replace_file(output, |file| Ok(doc.save_to(file)?))
+}
+
+/// Writes a new file next to `output` and then puts it in its place. An existing
+/// file keeps its old content until the new one is complete.
+///
+/// The editor offers another place to save when it reads one of the three
+/// messages below, see `isTargetBlocked` in `saveDocument.ts`.
+pub fn replace_file(
+    output: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), PdfError>,
+) -> Result<(), PdfError> {
+    let blocked = |message: &str| PdfError::Custom(message.into());
+    if std::fs::metadata(output).is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
+        return Err(blocked("Dosya salt okunur olduğu için üzerine yazılamadı. Lütfen farklı bir adla kaydedin."));
+    }
+
+    let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
+    let temp = output.with_file_name(format!("{stem}.pdfkit_tmp_{}.pdf", std::process::id()));
+    let file = File::create(&temp).map_err(|e| match e.kind() {
+        ErrorKind::PermissionDenied => blocked("Bu klasöre yazma izniniz yok. Lütfen başka bir klasör seçin."),
+        ErrorKind::NotFound => blocked("Klasör bulunamadı. Sürücü çıkarılmış olabilir. Lütfen başka bir klasör seçin."),
+        _ => e.into(),
+    })?;
+    let written = (|| {
+        let mut writer = BufWriter::new(file);
+        write(&mut writer)?;
+        writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        // Replacing needs the right to delete the old file, which a program that
+        // has it open may deny. It can still allow others to write into it.
+        std::fs::rename(&temp, output)
+            .or_else(|_| std::fs::copy(&temp, output).map(|_| ()))
+            .map_err(|e| match e.kind() {
+                ErrorKind::PermissionDenied => blocked(FILE_IN_USE),
+                _ if matches!(e.raw_os_error(), Some(32 | 33)) => blocked(FILE_IN_USE),
+                _ => e.into(),
+            })
+    })();
+    let _ = std::fs::remove_file(&temp);
+    written
+}
+
+/// Registers the overlay picture on the page and returns the drawing operators.
+fn overlay_image_content(
+    doc: &mut Document,
+    page_id: ObjectId,
+    overlay: &PageOverlay,
+    name: &str,
+) -> Result<String, PdfError> {
+    let image_id = build_rgba_image_xobject(doc, &overlay.png_data)?;
+    let name = add_page_resource(doc, page_id, "XObject", name, image_id)?;
+    let view = PageView::of(doc, page_id);
+    let (page_w, page_h) = view.size();
+    let [x, y, w, h] = overlay.bbox.unwrap_or([0.0, 0.0, page_w, page_h]);
+    let matrix = concat([w, 0.0, 0.0, h, x, y], view.to_user_space());
+    Ok(format!("q\n{} cm\n/{name} Do\nQ\n", matrix_operands(matrix, 2)))
+}
+
+/// Drawing operators for overlay texts, placed like the editor canvas does it:
+/// left aligned, first line hanging from the top edge of the text box.
+fn overlay_text_content(
+    doc: &mut Document,
+    page_id: ObjectId,
+    texts: &[OverlayText],
+    run: &TextRun,
+) -> Result<String, PdfError> {
+    let view = PageView::of(doc, page_id);
+    let (_, page_h) = view.size();
+    let mut content = String::new();
+    for item in texts {
+        let numbers = [item.x, item.y, item.font_size];
+        if item.text.trim().is_empty() || item.font_size <= 0.0 || numbers.iter().any(|n| !n.is_finite()) {
+            continue;
+        }
+        let font_name = run.register(doc, page_id)?;
+        content.push_str("q\n");
+        if item.opacity < 1.0 {
+            let state = opacity_state(doc, item.opacity);
+            let name = add_page_resource(doc, page_id, "ExtGState", GRAPHICS_STATE_NAME, state)?;
+            content.push_str(&format!("/{name} gs\n"));
+        }
+        let [r, g, b] = parse_hex_color(&item.color);
+        content.push_str(&format!("{r:.3} {g:.3} {b:.3} rg\nBT\n/{font_name} {:.2} Tf\n", item.font_size));
+
+        let spacing = item.line_height.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(DEFAULT_LINE_HEIGHT);
+        let mut baseline = page_h - item.y - run.baseline_offset(item.font_size);
+        let text = item.text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', " ");
+        for line in text.split('\n') {
+            if !line.trim().is_empty() {
+                let placed = concat([1.0, 0.0, 0.0, 1.0, item.x, baseline], view.to_user_space());
+                content.push_str(&format!("{} Tm\n{}\n", matrix_operands(placed, 4), run.show(line)));
+            }
+            baseline -= item.font_size * spacing;
+        }
+        content.push_str("ET\nQ\n");
+    }
+    Ok(content)
+}
+
+/// `#rrggbb` as PDF color components; black when it cannot be read.
+fn parse_hex_color(color: &str) -> [f64; 3] {
+    let value = color
+        .strip_prefix('#')
+        .filter(|hex| hex.len() == 6)
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .unwrap_or(0);
+    [value >> 16, (value >> 8) & 0xFF, value & 0xFF].map(|part| f64::from(part) / 255.0)
+}
+
 pub fn read_editor_document(path: &Path) -> Result<EditorLoadResult, PdfError> {
-    let mut doc = Document::load(path)?;
+    let mut doc = load_pdf(path)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);
     }
+    sync_editor_data(&mut doc);
 
-    let annotations_json = get_catalog_stream_string(&doc, b"PDFKit_EditorData");
-    if annotations_json.is_none() {
-        return Ok(EditorLoadResult {
-            annotations_json: None,
-            clean_pdf_bytes: None,
-        });
-    }
-
-    let stripped = strip_pdfkit_overlays(&mut doc);
-    let clean_pdf_bytes = if stripped {
-        doc.prune_objects();
+    let annotations_json = get_catalog_stream_string(&doc, EDITOR_DATA);
+    let mut clean_pdf_bytes = None;
+    if annotations_json.is_some() && strip_pdfkit_overlays(&mut doc) {
         let mut buf = Vec::new();
         doc.save_to(&mut buf)?;
-        Some(buf)
-    } else {
-        None
-    };
-
-    Ok(EditorLoadResult {
-        annotations_json,
-        clean_pdf_bytes,
-    })
+        clean_pdf_bytes = Some(buf);
+    }
+    Ok(EditorLoadResult { annotations_json, clean_pdf_bytes })
 }
 
+/// Like [`read_editor_document`] for a file that needs a password. The bytes
+/// are always returned, because the file itself cannot be shown.
+pub fn read_protected_document(path: &Path, password: &str) -> Result<EditorLoadResult, PdfError> {
+    let mut doc = load_pdf_bytes(&std::fs::read(path)?, Some(password))?;
+    doc.encryption_state = None;
+    sync_editor_data(&mut doc);
+
+    let annotations_json = get_catalog_stream_string(&doc, EDITOR_DATA);
+    if annotations_json.is_some() {
+        strip_pdfkit_overlays(&mut doc);
+    }
+    let mut buf = Vec::new();
+    doc.save_to(&mut buf)?;
+    Ok(EditorLoadResult { annotations_json, clean_pdf_bytes: Some(buf) })
+}
+
+const EDITOR_DATA: &[u8] = b"PDFKit_EditorData";
+const OVERLAY_STREAMS: &[u8] = b"PDFKit_OverlayStreams";
+
+/// How the page is shown: size, and where its corners lie in user space.
+fn view_fingerprint(doc: &Document, page_id: ObjectId) -> Object {
+    let view = PageView::of(doc, page_id);
+    let (width, height) = view.size();
+    let numbers = view.to_user_space().into_iter().chain([width, height]);
+    Object::Array(numbers.map(|n| Object::Real(n as f32)).collect())
+}
+
+fn same_view(a: &Object, b: &Object) -> bool {
+    let (Ok(a), Ok(b)) = (a.as_array(), b.as_array()) else { return false };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            matches!((a.as_float(), b.as_float()), (Ok(a), Ok(b)) if (a - b).abs() < 0.01)
+        })
+}
+
+/// Brings the embedded annotations in line with the pages as they are now.
+///
+/// Since they were saved, pages may have been moved, turned, cropped or removed
+/// by the page tools or another program. Annotations follow their page as long
+/// as it looks the same. Otherwise they stay visible as part of the page but
+/// can no longer be edited; those of removed pages are deleted.
+pub fn sync_editor_data(doc: &mut Document) {
+    let listed: Vec<ObjectId> = match doc.catalog().and_then(|c| c.get(OVERLAY_STREAMS)) {
+        Ok(Object::Array(items)) => items.iter().filter_map(|v| v.as_reference().ok()).collect(),
+        _ => return,
+    };
+    let Some(json) = get_catalog_stream_string(doc, EDITOR_DATA) else { return };
+    let Ok(old) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&json) else { return };
+
+    // Streams written before this was recorded have no origin and count as unmoved.
+    let origin = |doc: &Document, id: ObjectId| -> Option<i64> {
+        doc.get_object(id).and_then(Object::as_stream).ok()?.dict.get(OVERLAY_PAGE.as_bytes()).ok()?.as_i64().ok()
+    };
+    let known: HashSet<i64> = listed.iter().filter_map(|id| origin(doc, *id)).collect();
+    if known.is_empty() {
+        return;
+    }
+
+    let mut kept_streams = Vec::new();
+    let mut pages = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut page_count = 0;
+    for (number, page_id) in doc.get_pages() {
+        page_count = number;
+        // A page that occurs twice is one object; it can carry one set of annotations.
+        if !seen.insert(page_id) {
+            continue;
+        }
+        let own: Vec<ObjectId> =
+            page_content_refs(doc, page_id).into_iter().filter(|id| listed.contains(id)).collect();
+        let Some(from) = own.iter().find_map(|id| origin(doc, *id)) else {
+            kept_streams.extend(own);
+            continue;
+        };
+        let view = view_fingerprint(doc, page_id);
+        let unchanged = own.iter().all(|id| {
+            doc.get_object(*id)
+                .and_then(Object::as_stream)
+                .and_then(|s| s.dict.get(OVERLAY_VIEW.as_bytes()))
+                .is_ok_and(|saved| same_view(saved, &view))
+        });
+        if unchanged {
+            kept_streams.extend(own);
+            if let Some(items) = old.get(&from.to_string()) {
+                pages.insert(number.to_string(), items.clone());
+            }
+        }
+    }
+    // Annotations that draw nothing have no stream to go by.
+    for (number, items) in &old {
+        let page: i64 = number.parse().unwrap_or(0);
+        if !known.contains(&page) && page >= 1 && page <= i64::from(page_count) {
+            pages.entry(number.clone()).or_insert_with(|| items.clone());
+        }
+    }
+    if pages == old && kept_streams.len() == listed.len() {
+        return;
+    }
+
+    let data = serde_json::to_vec(&pages).unwrap_or_else(|_| b"{}".to_vec());
+    let data_id = doc.add_object(Stream::new(Dictionary::new(), data));
+    if let Ok(catalog) = doc.catalog_mut() {
+        catalog.set(EDITOR_DATA, Object::Reference(data_id));
+        catalog.set(OVERLAY_STREAMS, Object::Array(kept_streams.into_iter().map(Object::Reference).collect()));
+    }
+    prune_unreachable(doc);
+}
+
+/// Takes PDFKit's own layers out of the pages, and the annotations behind them
+/// out of the file. Returns whether there were any layers.
 pub fn strip_pdfkit_overlays(doc: &mut Document) -> bool {
+    sync_editor_data(doc);
+    // Old annotations must not stay behind unseen: they may be redacted by now.
+    let had_data = doc.catalog_mut().is_ok_and(|catalog| catalog.remove(EDITOR_DATA).is_some());
+    let had_layers = strip_layers(doc);
+    if had_data || had_layers {
+        prune_unreachable(doc);
+    }
+    had_layers
+}
+
+fn strip_layers(doc: &mut Document) -> bool {
     let Ok(cat) = doc.catalog() else { return false };
     let overlay_stream_ids: Vec<ObjectId> = match cat.get(b"PDFKit_OverlayStreams") {
         Ok(Object::Array(arr)) => arr.iter().filter_map(|obj| obj.as_reference().ok()).collect(),
@@ -2091,40 +2508,28 @@ pub fn strip_pdfkit_overlays(doc: &mut Document) -> bool {
     if overlay_stream_ids.is_empty() {
         return false;
     }
-    let page_map = doc.get_pages();
-    for &page_id in page_map.values() {
-        if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
-            if let Ok(contents) = page_dict.get_mut(b"Contents") {
-                match contents {
-                    Object::Array(ref mut arr) => {
-                        let backup = arr.clone();
-                        arr.retain(|item| {
-                            if let Ok(id) = item.as_reference() {
-                                !overlay_stream_ids.contains(&id)
-                            } else {
-                                true
-                            }
-                        });
-                        // Safety check: Never leave the page with zero contents (which makes it completely blank white)
-                        if arr.is_empty() && !backup.is_empty() {
-                            *arr = backup;
-                        }
-                    }
-                    Object::Reference(_id) => {
-                        // Never remove a single Contents reference, otherwise the page becomes 100% blank!
-                    }
-                    _ => {}
-                }
-            }
+    let mut stripped_pages = Vec::new();
+    for page_id in doc.get_pages().into_values() {
+        let Ok(page_dict) = doc.get_dictionary_mut(page_id) else { continue };
+        let Ok(Object::Array(contents)) = page_dict.get_mut(b"Contents") else { continue };
+        let before = contents.len();
+        contents.retain(|item| !item.as_reference().is_ok_and(|id| overlay_stream_ids.contains(&id)));
+        if contents.len() != before {
+            stripped_pages.push(page_id);
         }
     }
     for id in &overlay_stream_ids {
         doc.objects.remove(id);
     }
-    doc.prune_objects();
     if let Ok(cat_mut) = doc.catalog_mut() {
         cat_mut.remove(b"PDFKit_OverlayStreams");
     }
+    // Pictures and fonts of deleted overlays must not linger in the file.
+    drop_unused_entries(
+        doc,
+        &stripped_pages,
+        &[OVERLAY_IMAGE_NAME, UNICODE_FONT_NAME, GRAPHICS_STATE_NAME],
+    );
     true
 }
 
@@ -2199,4 +2604,48 @@ fn build_rgba_image_xobject(doc: &mut Document, bytes: &[u8]) -> Result<ObjectId
     let image_stream = Stream::new(image_dict, compressed_rgb);
     let img_id = doc.add_object(image_stream);
     Ok(img_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a system font the watermark falls back to base-14 Helvetica:
+    /// Turkish letters degrade, everything in Latin-1 stays correct.
+    #[test]
+    fn watermark_without_system_font_uses_helvetica() {
+        let dir = std::env::temp_dir().join(format!("pdfkit_wm_fallback_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, marked, clean) = (dir.join("src.pdf"), dir.join("marked.pdf"), dir.join("clean.pdf"));
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Parent", Object::Reference(pages_id)),
+        ]));
+        doc.set_object(
+            pages_id,
+            Dictionary::from_iter(vec![
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+                ("Count", Object::Integer(1)),
+            ]),
+        );
+        let catalog = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_id)),
+        ]));
+        doc.trailer.set("Root", catalog);
+        doc.save(&src).unwrap();
+
+        apply_watermark(&src, &marked, "GİZLİ (çöğ)", 40.0, 0.3, None).unwrap();
+        let doc = Document::load(&marked).unwrap();
+        let content = String::from_utf8(doc.get_page_content(doc.get_pages()[&1])).unwrap();
+        assert!(content.contains(r"(GIZLI \(\347\366g\)) Tj"), "{content}");
+
+        remove_watermark_doc(&marked, &clean, None, None).unwrap();
+        let doc = Document::load(&clean).unwrap();
+        assert!(!String::from_utf8_lossy(&doc.get_page_content(doc.get_pages()[&1])).contains("Tj"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

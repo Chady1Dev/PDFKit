@@ -14,11 +14,12 @@
   import CompareResultsSidebar from "../components/compare/CompareResultsSidebar.svelte";
   import {
     comparePdfs, cancelComparison, exportComparisonReport,
-    getPdfInfo, baseName, fmtSize,
+    getPdfInfo, isPasswordError, baseName, fmtSize,
     type CompareMode, type CompareOptions, type ComparisonResult,
     type DiffChangeItem, type EnrichedPageData, type PageAlignment,
     type BoundingBox,
   } from "../api";
+  import { errorText, locale, msg, t, tr } from "../i18n";
   import { openPdf, type PdfDocHandle } from "../pdf";
   import { pushToast, pendingFiles } from "../stores";
   import { logActivity } from "../activityStore";
@@ -48,11 +49,13 @@
   let rightDoc: LoadedCompareDoc | null = null;
   let loadingLeft = false;
   let loadingRight = false;
-  let leftError: string | null = null;
-  let rightError: string | null = null;
+  let leftError: unknown = null;
+  let rightError: unknown = null;
 
   // Comparison state
   let comparing = false;
+  /** Bumped by every start and stop, so a stopped comparison can tell that its result is unwanted. */
+  let comparisonRun = 0;
   let progressPercent = 0;
   let progressStage = "";
   let comparisonResult: ComparisonResult | null = null;
@@ -141,7 +144,7 @@
     }
   }
 
-  $: filteredChanges = filterChanges(allCombinedChanges, activeFilter, searchQuery);
+  $: filteredChanges = filterChanges(allCombinedChanges, activeFilter, searchQuery, $t);
   $: filteredSummary = computeFilteredSummary(
     filteredChanges,
     comparisonResult?.alignments ?? [],
@@ -150,6 +153,20 @@
     selectedChangeIndex >= 0 && selectedChangeIndex < filteredChanges.length
       ? filteredChanges[selectedChangeIndex]
       : null;
+
+  // The search runs on the displayed language, so switching it can change the result list.
+  let searchedLocale = $locale;
+  $: if ($locale !== searchedLocale) {
+    searchedLocale = $locale;
+    if (searchQuery.trim()) selectFirstResult();
+  }
+
+  // Draws the marks for a new filter, search or selection. This has to be a reactive statement:
+  // code that has just changed one of them still sees the old filteredChanges and selectedChange.
+  $: if (filteredChanges || selectedChange) {
+    drawHighlightOverlay("left");
+    drawHighlightOverlay("right");
+  }
 
   $: currentAlignment = (comparisonResult?.alignments ?? []).find(
     (a) => a.left_page === leftPage || a.right_page === rightPage,
@@ -174,21 +191,21 @@
     rightDoc?.handle.destroy().catch(() => {});
   });
 
-  function formatFriendlyError(err: unknown): string {
-    const msg = String(err || "");
-    if (msg.toLowerCase().includes("password") || msg.toLowerCase().includes("encrypted")) {
-      return "Bu PDF parola korumalıdır. Karşılaştırma öncesinde 'Şifrele' aracından şifresini kaldırın.";
+  function formatFriendlyError(err: unknown, translate = tr): string {
+    const text = String(err || "");
+    if (isPasswordError(err)) {
+      return translate(msg("Bu PDF parola korumalıdır. Karşılaştırma öncesinde 'Şifrele' aracından şifresini kaldırın."));
     }
-    if (msg.toLowerCase().includes("empty")) {
-      return "Seçilen PDF dosyasında geçerli sayfa bulunamadı.";
+    if (text.toLowerCase().includes("empty")) {
+      return translate(msg("Seçilen PDF dosyasında geçerli sayfa bulunamadı."));
     }
-    return `PDF dosyası açılamadı: ${msg}`;
+    return translate(msg("PDF dosyası açılamadı: {error}"), { error: translate(text) });
   }
 
   async function pickFile(side: "left" | "right") {
     const selected = await open({
       multiple: true,
-      filters: [{ name: "PDF Belgeleri", extensions: ["pdf"] }],
+      filters: [{ name: tr("PDF Belgeleri"), extensions: ["pdf"] }],
     });
     const paths = Array.isArray(selected)
       ? selected
@@ -200,7 +217,7 @@
     if (paths.length >= 2) {
       if (paths.length > 2) {
         pushToast(
-          "En fazla 2 PDF karşılaştırılabilir. İlk seçilen 2 dosya (1. Eski, 2. Yeni) olarak yüklendi.",
+          tr("En fazla 2 PDF karşılaştırılabilir. İlk seçilen 2 dosya (1. Eski, 2. Yeni) olarak yüklendi."),
           "info",
         );
       }
@@ -214,10 +231,7 @@
   }
 
   async function resetCompareTool() {
-    if (comparing) {
-      await cancelComparison().catch(() => {});
-      comparing = false;
-    }
+    await stopComparison();
     if (leftDoc) {
       await leftDoc.handle.destroy().catch(() => {});
     }
@@ -313,8 +327,7 @@
         try {
           handle = await openPdf(path);
         } catch (openErr: any) {
-          const msg = String(openErr || "").toLowerCase();
-          if (openErr?.name === "PasswordException" || msg.includes("password") || msg.includes("encrypted")) {
+          if (isPasswordError(openErr)) {
             const unlocked = await unlockPdfWithPrompt(path);
             if (!unlocked) {
               return;
@@ -337,6 +350,7 @@
         password,
       };
 
+      await stopComparison();
       const sidePrefix = side === "left" ? "L_" : "R_";
       for (const k of Array.from(renderCache.keys())) {
         if (k.startsWith(sidePrefix)) renderCache.delete(k);
@@ -360,10 +374,9 @@
         await renderRightPage();
       }
     } catch (e) {
-      const friendly = formatFriendlyError(e);
-      if (side === "left") leftError = friendly;
-      else rightError = friendly;
-      pushToast(friendly, "error");
+      if (side === "left") leftError = e;
+      else rightError = e;
+      pushToast(formatFriendlyError(e), "error");
     } finally {
       if (side === "left") loadingLeft = false;
       else loadingRight = false;
@@ -387,9 +400,7 @@
     renderCache.clear();
     await tick();
     await Promise.all([renderLeftPage(), renderRightPage()]);
-    if (comparisonResult && leftDoc && rightDoc) {
-      await runComparison();
-    }
+    await repeatComparison();
   }
 
   async function extractEnrichedPages(doc: LoadedCompareDoc): Promise<EnrichedPageData[]> {
@@ -418,9 +429,10 @@
 
   async function runComparison() {
     if (!leftDoc || !rightDoc || comparing) return;
+    const run = ++comparisonRun;
     comparing = true;
     progressPercent = 2;
-    progressStage = "Metin ve yapı katmanları hazırlanıyor…";
+    progressStage = msg("Metin ve yapı katmanları hazırlanıyor…");
     selectedChangeIndex = -1;
     inspectedVisualPairs.clear();
 
@@ -445,6 +457,7 @@
         extractEnrichedPages(leftDoc),
         extractEnrichedPages(rightDoc),
       ]);
+      if (run !== comparisonRun) return;
 
       const res = await comparePdfs(
         leftDoc.path,
@@ -453,6 +466,7 @@
         leftEnriched,
         rightEnriched,
       );
+      if (run !== comparisonRun) return;
 
       comparisonResult = res;
       allCombinedChanges = [...res.changes];
@@ -460,6 +474,7 @@
       await tick();
       await Promise.all([renderLeftPage(), renderRightPage()]);
       await runActivePairVisualAnalysis();
+      if (run !== comparisonRun) return;
 
       if (allCombinedChanges.length > 0) {
         selectedChangeIndex = 0;
@@ -467,28 +482,41 @@
 
       logActivity(
         [leftDoc.name, rightDoc.name],
-        "PDF Karşılaştırıldı",
-        `${allCombinedChanges.length} fark tespit edildi`,
+        msg("PDF Karşılaştırıldı"),
+        undefined,
+        `${allCombinedChanges.length} fark tespit edildi`, // i18n-ignore: stored in the activity log
       );
       pushToast(
         allCombinedChanges.length === 0
-          ? "İki PDF arasında anlamlı bir fark bulunamadı."
-          : `Karşılaştırma tamamlandı: ${allCombinedChanges.length} fark bulundu.`,
+          ? tr("İki PDF arasında anlamlı bir fark bulunamadı.")
+          : tr("Karşılaştırma tamamlandı: {n} fark bulundu.", { n: allCombinedChanges.length }),
         "success",
       );
     } catch (e) {
-      pushToast(`Karşılaştırma hatası: ${e}`, "error");
+      if (run !== comparisonRun) return;
+      pushToast(tr("Karşılaştırma hatası: {error}", { error: errorText(e) }), "error");
     } finally {
-      comparing = false;
-      progressPercent = 0;
-      progressStage = "";
+      if (run === comparisonRun) comparing = false;
     }
   }
 
-  async function handleCancelComparison() {
-    await cancelComparison();
+  async function stopComparison() {
+    if (!comparing) return;
+    comparisonRun++;
     comparing = false;
-    pushToast("Karşılaştırma iptal edildi.", "info");
+    await cancelComparison().catch(() => {});
+  }
+
+  /** For changes that make the current result, or the one being worked on, outdated. */
+  async function repeatComparison() {
+    if (!comparing && !comparisonResult) return;
+    await stopComparison();
+    await runComparison();
+  }
+
+  async function handleCancelComparison() {
+    await stopComparison();
+    pushToast(tr("Karşılaştırma iptal edildi."), "info");
   }
 
   async function renderLeftPage() {
@@ -604,8 +632,9 @@
             right_page: rightPage,
             left_rect: reg,
             right_rect: reg,
-            title: `Görsel Fark Bölgesi (${Math.round(reg.width)}x${Math.round(reg.height)} pt)`,
-            detail: `Sayfa ${leftPage} ↔ ${rightPage} üzerinde (${Math.round(reg.x)}, ${Math.round(reg.y)}) koordinatında piksel düzeyinde görsel fark tespit edildi.`,
+            // Turkish like the texts of the Rust core; translated when displayed.
+            title: `Görsel Fark Bölgesi (${Math.round(reg.width)}x${Math.round(reg.height)} pt)`, // i18n-ignore
+            detail: `Sayfa ${leftPage} ↔ ${rightPage} üzerinde (${Math.round(reg.x)}, ${Math.round(reg.y)}) koordinatında piksel düzeyinde görsel fark tespit edildi.`, // i18n-ignore
             before_text: null,
             after_text: null,
             is_heuristic: false,
@@ -623,8 +652,6 @@
               : a,
           );
         }
-        drawHighlightOverlay("left");
-        drawHighlightOverlay("right");
       }
     }
 
@@ -881,15 +908,11 @@
     if (item.left_page !== null && leftDoc && item.left_page !== leftPage) {
       leftPage = Math.max(1, Math.min(leftDoc.pageCount, item.left_page));
       await renderLeftPage();
-    } else {
-      drawHighlightOverlay("left");
     }
 
     if (item.right_page !== null && rightDoc && item.right_page !== rightPage) {
       rightPage = Math.max(1, Math.min(rightDoc.pageCount, item.right_page));
       await renderRightPage();
-    } else {
-      drawHighlightOverlay("right");
     }
 
     // Scroll both panes to center the change bounding box without triggering sync feedback
@@ -904,6 +927,12 @@
     }
   }
 
+  /** Call after changing the filter or the search. */
+  async function selectFirstResult() {
+    await tick(); // until then filteredChanges is the previous list
+    selectedChangeIndex = filteredChanges.length > 0 ? 0 : -1;
+  }
+
   async function stepChange(dir: "first" | "prev" | "next") {
     const nextIdx = navigateChangeIndex(selectedChangeIndex, filteredChanges.length, dir);
     if (nextIdx !== -1) {
@@ -915,7 +944,7 @@
     if (!comparisonResult) return;
     const output = await save({
       filters: [{ name: format.toUpperCase(), extensions: [format] }],
-      defaultPath: `karsilastirma_raporu.${format}`,
+      defaultPath: tr("karsilastirma_raporu.{format}", { format }),
     });
     if (!output) return;
     try {
@@ -925,32 +954,32 @@
         summary: filteredSummary,
       };
       await exportComparisonReport(exportPayload, output, format);
-      pushToast(`Rapor dışa aktarıldı: ${baseName(output)}`, "success", {
-        label: "Klasöre Git",
+      pushToast(tr("Rapor dışa aktarıldı: {name}", { name: baseName(output) }), "success", {
+        label: tr("Klasöre Git"),
         path: output,
       });
     } catch (e) {
-      pushToast(`Rapor dışa aktarma hatası: ${e}`, "error");
+      pushToast(tr("Rapor dışa aktarma hatası: {error}", { error: errorText(e) }), "error");
     }
   }
 
   const filterButtons: { id: FilterCategory; label: string }[] = [
-    { id: "all", label: "Tüm Farklar" },
-    { id: "text", label: "Metin" },
-    { id: "formatting", label: "Biçim & Yerleşim" },
-    { id: "images_graphics", label: "Görsel & Grafik" },
-    { id: "annotations", label: "Anotasyon" },
-    { id: "forms", label: "Form Alanları" },
-    { id: "header_footer", label: "Üst/Altbilgi" },
-    { id: "background", label: "Arka Plan" },
-    { id: "pages", label: "Sayfa Yapısı" },
+    { id: "all", label: msg("Tüm Farklar") },
+    { id: "text", label: msg("Metin") },
+    { id: "formatting", label: msg("Biçim & Yerleşim") },
+    { id: "images_graphics", label: msg("Görsel & Grafik") },
+    { id: "annotations", label: msg("Anotasyon") },
+    { id: "forms", label: msg("Form Alanları") },
+    { id: "header_footer", label: msg("Üst/Altbilgi") },
+    { id: "background", label: msg("Arka Plan") },
+    { id: "pages", label: msg("Sayfa Yapısı") },
   ];
 </script>
 
 <div class="flex h-full flex-col gap-3">
   <ToolHeader
-    title="PDF Karşılaştır"
-    description="Metin, görsel ve belge yapısı farklarını 3 ayrık katmanda %100 çevrimdışı analiz edin"
+    title={$t("PDF Karşılaştır")}
+    description={$t("Metin, görsel ve belge yapısı farklarını 3 ayrık katmanda %100 çevrimdışı analiz edin")}
   >
     <div class="flex flex-wrap items-center gap-2">
       <!-- Sıfırla Butonu -->
@@ -958,22 +987,22 @@
         type="button"
         class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-rose-500 active:scale-95 cursor-pointer"
         on:click={resetCompareTool}
-        title="Seçilen dosyaları ve karşılaştırma ekranını ilk haline sıfırla"
+        title={$t("Seçilen dosyaları ve karşılaştırma ekranını ilk haline sıfırla")}
       >
-        <RotateCcw size={13} /> Sıfırla
+        <RotateCcw size={13} /> {$t("Sıfırla")}
       </button>
 
       <!-- Karşılaştırma Modu -->
       <select
         bind:value={mode}
-        on:change={() => comparisonResult && runComparison()}
+        on:change={repeatComparison}
         class="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-        title="Karşılaştırma Modu"
+        title={$t("Karşılaştırma Modu")}
       >
-        <option value="auto">Otomatik (Metin + Görsel + Yapı)</option>
-        <option value="text_only">Yalnızca Metin Farkları</option>
-        <option value="visual_only">Görsel Karşılaştırma</option>
-        <option value="content_structure">İçerik ve Biçim Karşılaştırması</option>
+        <option value="auto">{$t("Otomatik (Metin + Görsel + Yapı)")}</option>
+        <option value="text_only">{$t("Yalnızca Metin Farkları")}</option>
+        <option value="visual_only">{$t("Görsel Karşılaştırma")}</option>
+        <option value="content_structure">{$t("İçerik ve Biçim Karşılaştırması")}</option>
       </select>
 
       <!-- Normalizasyon & Renk Ayarları -->
@@ -985,7 +1014,7 @@
             : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300'}"
         on:click={() => (showSettingsPanel = !showSettingsPanel)}
       >
-        <SlidersHorizontal size={14} /> Ayarlar
+        <SlidersHorizontal size={14} /> {$t("Ayarlar")}
       </button>
 
       <!-- Yer Değiştir (Swap) -->
@@ -994,9 +1023,9 @@
         disabled={!leftDoc && !rightDoc}
         class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
         on:click={swapDocuments}
-        title="Referans ve Karşılaştırılan PDF'lerin yerini değiştir"
+        title={$t("Referans ve Karşılaştırılan PDF'lerin yerini değiştir")}
       >
-        <ArrowLeftRight size={14} /> Yer Değiştir
+        <ArrowLeftRight size={14} /> {$t("Yer Değiştir")}
       </button>
 
       {#if comparing}
@@ -1005,7 +1034,7 @@
           class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-rose-500"
           on:click={handleCancelComparison}
         >
-          <Square size={13} /> İptal ({progressPercent}%)
+          <Square size={13} /> {$t("İptal ({percent}%)", { percent: progressPercent })}
         </button>
       {:else}
         <button
@@ -1014,7 +1043,7 @@
           class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500 disabled:opacity-40"
           on:click={runComparison}
         >
-          <Play size={13} /> Karşılaştır
+          <Play size={13} /> {$t("Karşılaştır")}
         </button>
       {/if}
     </div>
@@ -1045,8 +1074,8 @@
   {#if comparing}
     <div class="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 dark:border-indigo-900/60 dark:bg-indigo-950/40">
       <div class="mb-1 flex items-center justify-between text-xs font-medium text-indigo-700 dark:text-indigo-300">
-        <span>{progressStage || "Karşılaştırılıyor…"}</span>
-        <span>%{progressPercent}</span>
+        <span>{progressStage ? $t(progressStage) : $t("Karşılaştırılıyor…")}</span>
+        <span>{$t("%{percent}", { percent: progressPercent })}</span>
       </div>
       <div class="h-1.5 w-full overflow-hidden rounded-full bg-indigo-200 dark:bg-indigo-900">
         <div class="h-full bg-indigo-600 transition-all duration-150" style="width: {progressPercent}%"></div>
@@ -1063,14 +1092,14 @@
           <FileText size={16} />
         </div>
         <div class="min-w-0">
-          <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">1. Referans / Eski PDF</p>
+          <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">{$t("1. Referans / Eski PDF")}</p>
           {#if loadingLeft}
-            <p class="text-xs text-zinc-500">Yükleniyor…</p>
+            <p class="text-xs text-zinc-500">{$t("Yükleniyor…")}</p>
           {:else if leftDoc}
             <p class="truncate text-xs font-semibold text-zinc-800 dark:text-zinc-100" title={leftDoc.path}>{leftDoc.name}</p>
-            <p class="text-[11px] text-zinc-400">{leftDoc.pageCount} sayfa · {fmtSize(leftDoc.fileSize)}</p>
+            <p class="text-[11px] text-zinc-400">{$t("{n} sayfa", { n: leftDoc.pageCount })} · {fmtSize(leftDoc.fileSize)}</p>
           {:else}
-            <p class="text-xs text-zinc-400">Dosya seçilmedi</p>
+            <p class="text-xs text-zinc-400">{$t("Dosya seçilmedi")}</p>
           {/if}
         </div>
       </div>
@@ -1079,7 +1108,7 @@
         class="shrink-0 inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
         on:click={() => pickFile("left")}
       >
-        <FolderOpen size={13} /> {leftDoc ? "Değiştir" : "PDF Seç"}
+        <FolderOpen size={13} /> {leftDoc ? $t("Değiştir") : $t("PDF Seç")}
       </button>
     </div>
 
@@ -1095,10 +1124,10 @@
           syncScroll = !syncScroll;
           scrollGuard.reset();
         }}
-        title="Senkronize Kaydırma: Açık olduğunda iki bölme eşleşen sayfaları birlikte takip eder"
+        title={$t("Senkronize Kaydırma: Açık olduğunda iki bölme eşleşen sayfaları birlikte takip eder")}
       >
         {#if syncScroll}<Link2 size={13} />{:else}<Unlink2 size={13} />{/if}
-        <span>{syncScroll ? "Senkron Kaydırma" : "Bağımsız Kaydırma"}</span>
+        <span>{syncScroll ? $t("Senkron Kaydırma") : $t("Bağımsız Kaydırma")}</span>
       </button>
 
       <button
@@ -1108,9 +1137,9 @@
             ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'
             : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'}"
         on:click={toggleSyncZoom}
-        title="Yakınlaştırmayı Senkronize Et (Açıldığında yakınlaştırmayı %125'te eşitler)"
+        title={$t("Yakınlaştırmayı Senkronize Et (Açıldığında yakınlaştırmayı %125'te eşitler)")}
       >
-        <span>Senkron Zoom</span>
+        <span>{$t("Senkron Zoom")}</span>
       </button>
 
       <div class="h-4 w-px bg-zinc-200 dark:bg-zinc-700"></div>
@@ -1121,9 +1150,9 @@
           type="button"
           class="rounded-md px-2 py-1 font-medium {visualDisplayMode === 'side_by_side' ? 'bg-white text-zinc-900 shadow-sm dark:bg-zinc-700 dark:text-white' : 'text-zinc-500'}"
           on:click={() => (visualDisplayMode = "side_by_side")}
-          title="Yan Yana Görüntüleme ve Fark Vurgulama"
+          title={$t("Yan Yana Görüntüleme ve Fark Vurgulama")}
         >
-          <Columns2 size={12} class="inline mr-0.5" /> Yan Yana
+          <Columns2 size={12} class="inline mr-0.5" /> {$t("Yan Yana")}
         </button>
         <button
           type="button"
@@ -1132,7 +1161,7 @@
             visualDisplayMode = "overlay";
             tick().then(() => updateCompositeView());
           }}
-          title="Saydamlık Ayarlı Üst Üste Bindirme (Overlay)"
+          title={$t("Saydamlık Ayarlı Üst Üste Bindirme (Overlay)")}
         >
           <Layers size={12} class="inline mr-0.5" /> Overlay
         </button>
@@ -1143,9 +1172,9 @@
             visualDisplayMode = "heatmap";
             tick().then(() => updateCompositeView());
           }}
-          title="Fark / Isı Haritası (Difference Map)"
+          title={$t("Fark / Isı Haritası (Difference Map)")}
         >
-          <Flame size={12} class="inline mr-0.5" /> Isı Haritası
+          <Flame size={12} class="inline mr-0.5" /> {$t("Isı Haritası")}
         </button>
         <button
           type="button"
@@ -1154,9 +1183,9 @@
             visualDisplayMode = "quick_flip";
             tick().then(() => updateCompositeView());
           }}
-          title="İki Görünüm Arasında Hızlı Geçiş"
+          title={$t("İki Görünüm Arasında Hızlı Geçiş")}
         >
-          <Eye size={12} class="inline mr-0.5" /> Geçiş
+          <Eye size={12} class="inline mr-0.5" /> {$t("Geçiş")}
         </button>
       </div>
     </div>
@@ -1168,14 +1197,14 @@
           <FileText size={16} />
         </div>
         <div class="min-w-0">
-          <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">2. Karşılaştırılan / Yeni PDF</p>
+          <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">{$t("2. Karşılaştırılan / Yeni PDF")}</p>
           {#if loadingRight}
-            <p class="text-xs text-zinc-500">Yükleniyor…</p>
+            <p class="text-xs text-zinc-500">{$t("Yükleniyor…")}</p>
           {:else if rightDoc}
             <p class="truncate text-xs font-semibold text-zinc-800 dark:text-zinc-100" title={rightDoc.path}>{rightDoc.name}</p>
-            <p class="text-[11px] text-zinc-400">{rightDoc.pageCount} sayfa · {fmtSize(rightDoc.fileSize)}</p>
+            <p class="text-[11px] text-zinc-400">{$t("{n} sayfa", { n: rightDoc.pageCount })} · {fmtSize(rightDoc.fileSize)}</p>
           {:else}
-            <p class="text-xs text-zinc-400">Dosya seçilmedi</p>
+            <p class="text-xs text-zinc-400">{$t("Dosya seçilmedi")}</p>
           {/if}
         </div>
       </div>
@@ -1184,15 +1213,15 @@
         class="shrink-0 inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
         on:click={() => pickFile("right")}
       >
-        <FolderOpen size={13} /> {rightDoc ? "Değiştir" : "PDF Seç"}
+        <FolderOpen size={13} /> {rightDoc ? $t("Değiştir") : $t("PDF Seç")}
       </button>
     </div>
   </div>
 
-  {#if leftError || rightError}
+  {#if leftError !== null || rightError !== null}
     <div class="flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300">
       <AlertTriangle size={15} class="shrink-0" />
-      <span>{leftError || rightError}</span>
+      <span>{formatFriendlyError(leftError ?? rightError, $t)}</span>
     </div>
   {/if}
 
@@ -1206,17 +1235,17 @@
           <div class="flex items-center gap-3">
             <span class="font-semibold text-indigo-600 dark:text-indigo-400">
               {visualDisplayMode === "overlay"
-                ? "Saydamlık Ayarlı Üst Üste Bindirme"
+                ? $t("Saydamlık Ayarlı Üst Üste Bindirme")
                 : visualDisplayMode === "heatmap"
-                ? "Piksel Fark / Isı Haritası"
-                : "Hızlı Geçiş Modu"}
+                ? $t("Piksel Fark / Isı Haritası")
+                : $t("Hızlı Geçiş Modu")}
             </span>
-            <span class="text-zinc-500">Sol Sayfa #{leftPage} ↔ Sağ Sayfa #{rightPage}</span>
+            <span class="text-zinc-500">{$t("Sol Sayfa #{left} ↔ Sağ Sayfa #{right}", { left: leftPage, right: rightPage })}</span>
           </div>
 
           {#if visualDisplayMode === "overlay"}
             <div class="flex items-center gap-2">
-              <span class="text-zinc-500">Referans (%0)</span>
+              <span class="text-zinc-500">{$t("Referans (%0)")}</span>
               <input
                 type="range"
                 min="0"
@@ -1226,7 +1255,7 @@
                 on:input={() => updateCompositeView()}
                 class="w-36"
               />
-              <span class="text-zinc-500">Yeni (%100)</span>
+              <span class="text-zinc-500">{$t("Yeni (%100)")}</span>
             </div>
           {:else if visualDisplayMode === "quick_flip"}
             <button
@@ -1238,13 +1267,15 @@
               }}
             >
               <RefreshCw size={12} />
-              Şu An Gösterilen: {quickFlipShowRight ? `Yeni PDF (Sayfa ${rightPage})` : `Referans PDF (Sayfa ${leftPage})`} — Geçiş Yap
+              {quickFlipShowRight
+                ? $t("Şu An Gösterilen: Yeni PDF (Sayfa {page}) — Geçiş Yap", { page: rightPage })
+                : $t("Şu An Gösterilen: Referans PDF (Sayfa {page}) — Geçiş Yap", { page: leftPage })}
             </button>
           {/if}
         </div>
 
-        <div class="flex flex-1 items-start justify-center overflow-auto rounded-xl border border-zinc-200 bg-zinc-200/60 p-4 dark:border-zinc-800 dark:bg-zinc-950">
-          <canvas bind:this={compositeCanvas} class="rounded bg-white shadow-lg"></canvas>
+        <div class="flex flex-1 items-start overflow-auto rounded-xl border border-zinc-200 bg-zinc-200/60 p-4 dark:border-zinc-800 dark:bg-zinc-950">
+          <canvas bind:this={compositeCanvas} class="mx-auto rounded bg-white shadow-lg"></canvas>
         </div>
       {/if}
 
@@ -1263,7 +1294,7 @@
                 disabled={!leftDoc || leftPage <= 1}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => setLeftPageNumber(leftPage - 1)}
-                title="Önceki Sayfa"
+                title={$t("Önceki Sayfa")}
               >
                 <ChevronLeft size={14} />
               </button>
@@ -1282,7 +1313,7 @@
                 disabled={!leftDoc || leftPage >= leftDoc.pageCount}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => setLeftPageNumber(leftPage + 1)}
-                title="Sonraki Sayfa"
+                title={$t("Sonraki Sayfa")}
               >
                 <ChevronRight size={14} />
               </button>
@@ -1291,11 +1322,14 @@
             {#if currentAlignment && currentAlignment.left_page === leftPage}
               <span class="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
                 {#if currentAlignment.status === "deleted"}
-                  Silinen Sayfa
+                  {$t("Silinen Sayfa")}
                 {:else if currentAlignment.status === "moved"}
-                  Taşındı → Sağ #{currentAlignment.right_page}
+                  {$t("Taşındı → Sağ #{page}", { page: currentAlignment.right_page ?? "" })}
                 {:else if currentAlignment.right_page}
-                  Eşleşen: Sağ #{currentAlignment.right_page} (%{Math.round(currentAlignment.similarity * 100)})
+                  {$t("Eşleşen: Sağ #{page} (%{percent})", {
+                    page: currentAlignment.right_page,
+                    percent: Math.round(currentAlignment.similarity * 100),
+                  })}
                 {/if}
               </span>
             {/if}
@@ -1306,17 +1340,17 @@
                 disabled={!leftDoc}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => changePaneZoom("left", -0.2)}
-                title="Uzaklaştır"
+                title={$t("Uzaklaştır")}
               >
                 <ZoomOut size={14} />
               </button>
-              <span class="w-11 text-center font-mono text-[11px]">%{Math.round(leftScale * 100)}</span>
+              <span class="w-11 text-center font-mono text-[11px]">{$t("%{percent}", { percent: Math.round(leftScale * 100) })}</span>
               <button
                 type="button"
                 disabled={!leftDoc}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => changePaneZoom("left", 0.2)}
-                title="Yakınlaştır"
+                title={$t("Yakınlaştır")}
               >
                 <ZoomIn size={14} />
               </button>
@@ -1325,7 +1359,7 @@
                 disabled={!leftDoc}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => fitPaneWidth("left")}
-                title="Genişliğe Sığdır"
+                title={$t("Genişliğe Sığdır")}
               >
                 <MoveHorizontal size={13} />
               </button>
@@ -1334,7 +1368,7 @@
                 disabled={!leftDoc}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => fitPanePage("left")}
-                title="Sayfaya Sığdır"
+                title={$t("Sayfaya Sığdır")}
               >
                 <Maximize2 size={13} />
               </button>
@@ -1345,10 +1379,10 @@
           <div
             bind:this={leftScrollContainer}
             on:scroll={() => handlePaneScroll("left")}
-            class="flex flex-1 items-start justify-center overflow-auto bg-zinc-100/80 p-3 dark:bg-zinc-950/60"
+            class="flex flex-1 items-start overflow-auto bg-zinc-100/80 p-3 dark:bg-zinc-950/60"
           >
             {#if leftDoc}
-              <div class="relative inline-block shadow-md">
+              <div class="relative mx-auto inline-block shadow-md">
                 <canvas bind:this={leftCanvas} class="block bg-white"></canvas>
                 <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
                 <canvas
@@ -1362,10 +1396,10 @@
                 type="button"
                 on:click={() => pickFile("left")}
                 class="flex h-full w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-zinc-300/80 bg-white/40 p-6 text-center text-xs text-zinc-400 transition-all hover:border-indigo-400 hover:bg-indigo-50/40 hover:text-indigo-600 dark:border-zinc-800 dark:bg-zinc-900/30 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/20 dark:hover:text-indigo-300"
-                title="Referans (Eski) PDF dosyasını seçmek için tıklayın"
+                title={$t("Referans (Eski) PDF dosyasını seçmek için tıklayın")}
               >
                 <FileText size={32} class="opacity-50" />
-                <p class="font-medium">Referans (Eski) PDF dosyasını seçin veya buraya sürükleyin</p>
+                <p class="font-medium">{$t("Referans (Eski) PDF dosyasını seçin veya buraya sürükleyin")}</p>
               </button>
             {/if}
           </div>
@@ -1381,7 +1415,7 @@
                 disabled={!rightDoc || rightPage <= 1}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => setRightPageNumber(rightPage - 1)}
-                title="Önceki Sayfa"
+                title={$t("Önceki Sayfa")}
               >
                 <ChevronLeft size={14} />
               </button>
@@ -1400,7 +1434,7 @@
                 disabled={!rightDoc || rightPage >= rightDoc.pageCount}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => setRightPageNumber(rightPage + 1)}
-                title="Sonraki Sayfa"
+                title={$t("Sonraki Sayfa")}
               >
                 <ChevronRight size={14} />
               </button>
@@ -1409,11 +1443,14 @@
             {#if currentAlignment && currentAlignment.right_page === rightPage}
               <span class="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
                 {#if currentAlignment.status === "added"}
-                  Yeni Eklenen Sayfa
+                  {$t("Yeni Eklenen Sayfa")}
                 {:else if currentAlignment.status === "moved"}
-                  Taşındı ← Sol #{currentAlignment.left_page}
+                  {$t("Taşındı ← Sol #{page}", { page: currentAlignment.left_page ?? "" })}
                 {:else if currentAlignment.left_page}
-                  Eşleşen: Sol #{currentAlignment.left_page} (%{Math.round(currentAlignment.similarity * 100)})
+                  {$t("Eşleşen: Sol #{page} (%{percent})", {
+                    page: currentAlignment.left_page,
+                    percent: Math.round(currentAlignment.similarity * 100),
+                  })}
                 {/if}
               </span>
             {/if}
@@ -1424,17 +1461,17 @@
                 disabled={!rightDoc}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => changePaneZoom("right", -0.2)}
-                title="Uzaklaştır"
+                title={$t("Uzaklaştır")}
               >
                 <ZoomOut size={14} />
               </button>
-              <span class="w-11 text-center font-mono text-[11px]">%{Math.round(rightScale * 100)}</span>
+              <span class="w-11 text-center font-mono text-[11px]">{$t("%{percent}", { percent: Math.round(rightScale * 100) })}</span>
               <button
                 type="button"
                 disabled={!rightDoc}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => changePaneZoom("right", 0.2)}
-                title="Yakınlaştır"
+                title={$t("Yakınlaştır")}
               >
                 <ZoomIn size={14} />
               </button>
@@ -1443,7 +1480,7 @@
                 disabled={!rightDoc}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => fitPaneWidth("right")}
-                title="Genişliğe Sığdır"
+                title={$t("Genişliğe Sığdır")}
               >
                 <MoveHorizontal size={13} />
               </button>
@@ -1452,7 +1489,7 @@
                 disabled={!rightDoc}
                 class="rounded p-1 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800"
                 on:click={() => fitPanePage("right")}
-                title="Sayfaya Sığdır"
+                title={$t("Sayfaya Sığdır")}
               >
                 <Maximize2 size={13} />
               </button>
@@ -1463,10 +1500,10 @@
           <div
             bind:this={rightScrollContainer}
             on:scroll={() => handlePaneScroll("right")}
-            class="flex flex-1 items-start justify-center overflow-auto bg-zinc-100/80 p-3 dark:bg-zinc-950/60"
+            class="flex flex-1 items-start overflow-auto bg-zinc-100/80 p-3 dark:bg-zinc-950/60"
           >
             {#if rightDoc}
-              <div class="relative inline-block shadow-md">
+              <div class="relative mx-auto inline-block shadow-md">
                 <canvas bind:this={rightCanvas} class="block bg-white"></canvas>
                 <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
                 <canvas
@@ -1480,10 +1517,10 @@
                 type="button"
                 on:click={() => pickFile("right")}
                 class="flex h-full w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-zinc-300/80 bg-white/40 p-6 text-center text-xs text-zinc-400 transition-all hover:border-indigo-400 hover:bg-indigo-50/40 hover:text-indigo-600 dark:border-zinc-800 dark:bg-zinc-900/30 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/20 dark:hover:text-indigo-300"
-                title="Karşılaştırılacak (Yeni) PDF dosyasını seçmek için tıklayın"
+                title={$t("Karşılaştırılacak (Yeni) PDF dosyasını seçmek için tıklayın")}
               >
                 <FileText size={32} class="opacity-50" />
-                <p class="font-medium">Karşılaştırılacak (Yeni) PDF dosyasını seçin veya buraya sürükleyin</p>
+                <p class="font-medium">{$t("Karşılaştırılacak (Yeni) PDF dosyasını seçin veya buraya sürükleyin")}</p>
               </button>
             {/if}
           </div>
@@ -1504,15 +1541,9 @@
       onExportReport={handleExportReport}
       onSelectFilter={(id) => {
         activeFilter = id;
-        selectedChangeIndex = filteredChanges.length > 0 ? 0 : -1;
-        drawHighlightOverlay("left");
-        drawHighlightOverlay("right");
+        selectFirstResult();
       }}
-      onSearchInput={() => {
-        selectedChangeIndex = filteredChanges.length > 0 ? 0 : -1;
-        drawHighlightOverlay("left");
-        drawHighlightOverlay("right");
-      }}
+      onSearchInput={selectFirstResult}
       onStepChange={stepChange}
       onSelectChange={selectChange}
     />

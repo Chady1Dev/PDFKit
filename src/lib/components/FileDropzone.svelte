@@ -3,11 +3,12 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { onMount, onDestroy } from "svelte";
   import { UploadCloud } from "@lucide/svelte";
+  import { msg, t, tr } from "../i18n";
 
   /** Allowed extensions without dot, e.g. ["pdf"] or ["png","jpg"]. */
   export let extensions: string[] = ["pdf"];
   export let multiple = false;
-  export let label = "Dosyaları buraya sürükleyin veya tıklayın";
+  export let label: string = msg("Dosyaları buraya sürükleyin veya tıklayın");
   export let onFiles: (paths: string[]) => void;
 
   let dragging = false;
@@ -19,23 +20,18 @@
   async function pick() {
     const selected = await open({
       multiple,
-      filters: [{ name: "Dosyalar", extensions }],
+      filters: [{ name: tr("Dosyalar"), extensions }],
     });
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
     onFiles(paths.filter(matches));
   }
 
+  // Only the look: App.svelte receives dropped files and hands them to the
+  // current view, or to the tool in the sidebar they were dropped on.
   onMount(async () => {
     unlisten = await getCurrentWebview().onDragDropEvent((event) => {
-      if (event.payload.type === "over") dragging = true;
-      else if (event.payload.type === "leave") dragging = false;
-      else if (event.payload.type === "drop") {
-        dragging = false;
-        const paths = event.payload.paths.filter(matches);
-        const limited = multiple ? paths : paths.slice(0, 1);
-        if (limited.length) onFiles(limited);
-      }
+      dragging = event.payload.type === "enter" || event.payload.type === "over";
     });
   });
 
@@ -50,6 +46,6 @@
   on:click={pick}
 >
   <UploadCloud size={28} />
-  <span>{label}</span>
+  <span>{$t(label)}</span>
   <span class="text-xs opacity-60">{extensions.map((e) => `.${e}`).join(", ")}</span>
 </button>

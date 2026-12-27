@@ -197,7 +197,8 @@ pub fn run_python_engine(
             .arg("--format")
             .arg(format)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped())
+            .env("PYTHONIOENCODING", "utf-8");
 
         #[cfg(target_os = "windows")]
         {
@@ -212,6 +213,13 @@ pub fn run_python_engine(
 
         ACTIVE_CONVERSION_PID.store(child.id(), Ordering::SeqCst);
 
+        // Drain stderr on its own thread so a chatty library can never block the pipe.
+        // Its last line explains crashes that happen before the engine can report JSON.
+        let stderr_reader = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || last_non_empty_line(BufReader::new(stderr)))
+        });
+        let mut engine_error: Option<String> = None;
+
         let app_clone = app.clone();
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
@@ -221,7 +229,7 @@ pub fn run_python_engine(
                 } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
                     if val.get("type").and_then(|t| t.as_str()) == Some("error") {
                         if let Some(msg) = val.get("message").and_then(|m| m.as_str()) {
-                            last_error_message = Some(msg.to_string());
+                            engine_error = Some(msg.to_string());
                         }
                     }
                 }
@@ -230,6 +238,7 @@ pub fn run_python_engine(
 
         let status = child.wait();
         ACTIVE_CONVERSION_PID.store(0, Ordering::SeqCst);
+        let stderr_line = stderr_reader.and_then(|t| t.join().ok()).flatten();
 
         if CANCELLATION_REQUESTED.load(Ordering::SeqCst) {
             if Path::new(output_path).exists() {
@@ -248,6 +257,17 @@ pub fn run_python_engine(
             }
             _ => {}
         }
+
+        // Another interpreter can only help when this one is missing a package. A real
+        // conversion error would just repeat for every Python found on the system.
+        let error = engine_error.or(stderr_line);
+        let missing_package = error.as_deref().map_or(true, is_missing_package_error);
+        if error.is_some() {
+            last_error_message = error;
+        }
+        if !missing_package {
+            break;
+        }
     }
 
     if CANCELLATION_REQUESTED.load(Ordering::SeqCst) {
@@ -262,6 +282,31 @@ pub fn run_python_engine(
     }
 
     Err("Gelişmiş motor başlatılamadı. Word ve PowerPoint dönüşümleri için sisteminizde Python 3.10+ ve gerekli kütüphanelerin (pymupdf, pdf2docx, python-docx, python-pptx, xlsxwriter) kurulu olduğundan emin olun.".to_string())
+}
+
+/// Reads a stream to the end and returns its last non-empty line.
+fn last_non_empty_line(mut reader: impl std::io::BufRead) -> Option<String> {
+    let mut last = None;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return last,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf).trim().to_string();
+                if !line.is_empty() {
+                    last = Some(line);
+                }
+            }
+        }
+    }
+}
+
+/// True when the interpreter itself is unusable (no package, Microsoft Store stub, ...).
+fn is_missing_package_error(message: &str) -> bool {
+    message.contains("No module named")
+        || message.contains("ModuleNotFoundError")
+        || message.contains("Microsoft Store")
 }
 
 /// Returns candidate Python commands and direct executable paths (in case Python was installed while PDFKit was already running and PATH is not yet refreshed in process memory).
@@ -318,3 +363,20 @@ pub fn get_python_candidates() -> Vec<String> {
     candidates
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_last_non_empty_stderr_line() {
+        let data = b"Traceback (most recent call last):\n  File x\nSyntaxError: bad\n\n";
+        assert_eq!(last_non_empty_line(&data[..]).as_deref(), Some("SyntaxError: bad"));
+        assert_eq!(last_non_empty_line(&b""[..]), None);
+    }
+
+    #[test]
+    fn only_missing_packages_try_the_next_python() {
+        assert!(is_missing_package_error("No module named 'pymupdf'"));
+        assert!(!is_missing_package_error("SyntaxError: source code string cannot contain null bytes"));
+    }
+}

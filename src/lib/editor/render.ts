@@ -1,4 +1,5 @@
 import type { Annotation } from "../docStore";
+import { LINE_HEIGHT } from "./textLayout";
 
 export const defaultHighlighterColors = [
   "#fef08a", // soft yellow
@@ -114,7 +115,9 @@ export function drawSingleAnnotation(
     offCtx.font = `${item.fontSize || 18}px sans-serif`;
     offCtx.fillStyle = item.color || "#9333ea";
     offCtx.textBaseline = "top";
-    offCtx.fillText(item.text, item.x, item.y);
+    const { x, y } = item;
+    const lineHeight = (item.fontSize || 18) * LINE_HEIGHT;
+    item.text.split("\n").forEach((line, i) => offCtx.fillText(line, x, y + i * lineHeight));
   } else if (item.type === "rect" && item.x !== undefined && item.y !== undefined) {
     if (item.opacity !== undefined) offCtx.globalAlpha = item.opacity;
     if (item.fillColor && item.fillColor !== "transparent") {

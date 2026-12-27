@@ -9,6 +9,7 @@ export type ViewId =
   | "organize"
   | "compress"
   | "images"
+  | "ocr"
   | "security"
   | "annotate"
   | "compare"
@@ -63,7 +64,7 @@ export const theme = createTheme();
 export interface ToastItem {
   id: number;
   message: string;
-  kind: "success" | "error" | "info";
+  kind: "success" | "error" | "warning" | "info";
   actionLabel?: string;
   actionPath?: string;
 }

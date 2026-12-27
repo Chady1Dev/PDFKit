@@ -18,6 +18,8 @@ _root = os.path.dirname(_tests_dir)
 if _root not in sys.path:
     sys.path.insert(0, _root)
 
+import tests  # noqa: F401  (adds src-tauri/scripts to sys.path)
+
 from python_engine.dispatcher import dispatch_conversion
 from tests.test_helpers import create_sample_pdf
 
@@ -87,6 +89,8 @@ class TestDispatcherIntegration(unittest.TestCase):
         out = self._get_out("docx")
         dispatcher_script = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "src-tauri",
+            "scripts",
             "python_engine",
             "dispatcher.py"
         )

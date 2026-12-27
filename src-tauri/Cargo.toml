@@ -1,6 +1,6 @@
 [package]
 name = "pdfkit"
-version = "1.1.0"
+version = "1.2.0"
 description = "Ultra-lightweight local-first PDF toolbox"
 edition = "2021"
 rust-version = "1.77"
@@ -26,7 +26,9 @@ lopdf = "0.44"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 flate2 = "1"
 getrandom = "0.2"
-windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Printing"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Printing", "Win32_Security_Cryptography", "Win32_System_Time", "Win32_Storage_Xps"] }
+# WinRT bindings for the OCR engine and PDF renderer built into Windows; same version tauri already pulls in.
+windows = { version = "0.61", features = ["Foundation", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Data_Pdf", "UI"] }
 zip = { version = "4.2.0", default-features = false, features = ["deflate"] }
 tauri-plugin-single-instance = "2"
 

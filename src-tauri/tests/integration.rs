@@ -1,7 +1,7 @@
 //! End-to-end tests exercising the Tauri command functions against real
 //! files in a temp directory. Run with: `cargo test`.
 
-use lopdf::{Document, Object};
+use lopdf::{dictionary, Document, Object, Stream};
 use pdfkit_lib::commands;
 use pdfkit_lib::commands::organize::OrganizePage;
 use pdfkit_lib::commands::split::PageRange;
@@ -589,16 +589,12 @@ fn write_and_stamp_binary() {
     let src = ws.join("src.pdf");
     make_pdf(&src, 1);
 
-    // Signature PNG via write_binary_file (same path the frontend uses).
+    // Signature PNG via write_binary (what the write_binary_file command calls).
     let sig = ws.join("sig.png");
     let img = image::RgbImage::from_pixel(10, 5, image::Rgb([0, 0, 200]));
     let mut buf = std::io::Cursor::new(Vec::new());
     img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
-    run(commands::images::write_binary_file(
-        sig.to_string_lossy().into_owned(),
-        buf.into_inner(),
-    ))
-    .unwrap();
+    commands::images::write_binary(&sig, &buf.into_inner()).unwrap();
     assert!(sig.exists());
 
     let out = ws.join("signed.pdf");
@@ -798,27 +794,25 @@ fn stamp_page_overlays() {
         png_data,
         replace_page_content: false,
         bbox: None,
+        texts: Vec::new(),
     }];
 
 
-    let res = run(commands::annotate::stamp_page_overlays(
-        src.to_string_lossy().into_owned(),
-        out.to_string_lossy().into_owned(),
+    let res = commands::annotate::apply_overlays(
+        &src,
+        None,
+        &out,
         overlays,
         Some(r#"{"1":[{"id":"test-1","type":"text","text":"Merhaba"}]}"#.to_string()),
-        None,
-    ))
+    )
     .unwrap();
 
     assert_eq!(res.total_pages, 2);
     let check = Document::load(&out).unwrap();
     assert_eq!(check.get_pages().len(), 2);
 
-    // Verify load_editor_document recovers the JSON and clean PDF
-    let loaded = run(commands::annotate::load_editor_document(
-        out.to_string_lossy().into_owned(),
-    ))
-    .unwrap();
+    // Verify read_editor_document recovers the JSON and clean PDF
+    let loaded = commands::annotate::read_editor_document(&out).unwrap();
     assert!(loaded.annotations_json.is_some());
     assert!(loaded.annotations_json.unwrap().contains("Merhaba"));
     assert!(loaded.clean_pdf_bytes.is_some());
@@ -828,6 +822,118 @@ fn stamp_page_overlays() {
     let p1_id = clean_doc.get_pages()[&1];
     let p1 = clean_doc.get_dictionary(p1_id).unwrap();
     println!("CLEAN DOC P1 CONTENTS: {:?}", p1.get(b"Contents"));
+}
+
+/// The request the frontend's `invokeFrame` would send.
+fn frame(meta: serde_json::Value, blobs: &[&[u8]]) -> pdfkit_lib::ipc::Frame {
+    pdfkit_lib::ipc::Frame::parse(pdfkit_lib::ipc::build_frame(&meta, blobs).unwrap()).unwrap()
+}
+
+/// Pictures belong to their overlays by position, and the document that may
+/// follow them wins over the file on disk.
+#[test]
+fn stamp_request_assigns_blobs_to_overlays() {
+    let ws = workspace("stamp_frame");
+    let (disk, open, out) = (ws.join("disk.pdf"), ws.join("open.pdf"), ws.join("out.pdf"));
+    make_pdf(&disk, 1);
+    make_pdf(&open, 2);
+    let picture = |width: u32| {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(width, 9, image::Rgba([0, 0, 200, 128]))
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    };
+    let meta = serde_json::json!({
+        "input": disk, "output": out, "editor_data": null,
+        "overlays": [
+            { "page": 1 },
+            { "page": 2, "bbox": null, "replace_page_content": false },
+            { "page": 1, "texts": [{ "text": "Şöför", "x": 20, "y": 30, "font_size": 12, "color": "#112233" }] },
+        ],
+    });
+    let (first, second) = (picture(11), picture(22));
+    let widths = |page: u32| {
+        let doc = Document::load(&out).unwrap();
+        let images = doc.get_page_images(doc.get_pages()[&page]).unwrap();
+        images.iter().map(|image| image.width).collect::<Vec<_>>()
+    };
+
+    let bytes = std::fs::read(&open).unwrap();
+    let res = commands::annotate::stamp_frame(&frame(meta.clone(), &[&first, &second, b"", &bytes])).unwrap();
+    assert_eq!(res.total_pages, 2, "the bytes sent along are used, not the file");
+    assert_eq!((widths(1), widths(2)), (vec![11], vec![22]));
+
+    // Without the document the file on disk is used; it has no second page.
+    let one = serde_json::json!({ "input": disk, "output": out, "editor_data": null, "overlays": [{ "page": 1 }] });
+    assert_eq!(commands::annotate::stamp_frame(&frame(one, &[&first])).unwrap().total_pages, 1);
+    // A missing picture must not shift the others.
+    assert!(commands::annotate::stamp_frame(&frame(meta, &[&first, &second])).is_err());
+}
+
+/// Everything a reader cannot see must be gone: metadata, scripts, attachments
+/// and the editable copy of the annotations that PDFKit itself stores.
+#[test]
+fn sanitizer_removes_hidden_data() {
+    let ws = workspace("sanitize");
+    let (src, edited, out) = (ws.join("src.pdf"), ws.join("edited.pdf"), ws.join("out.pdf"));
+    make_pdf(&src, 1);
+    let mut doc = Document::load(&src).unwrap();
+    let mut hidden = |text: &str| doc.add_object(Stream::new(dictionary! {}, text.as_bytes().to_vec()));
+    let (attachment, associated, xmp) = (hidden("GIZLI-EK"), hidden("GIZLI-AF"), hidden("GIZLI-XMP"));
+    let info = doc.add_object(dictionary! { "Author" => Object::string_literal("GIZLI-YAZAR") });
+    doc.trailer.set("Info", info);
+    let catalog = doc.catalog_mut().unwrap();
+    catalog.set("Metadata", xmp);
+    catalog.set("AF", vec![associated.into()]);
+    catalog.set("OpenAction", dictionary! { "S" => "JavaScript", "JS" => Object::string_literal("GIZLI-JS") });
+    catalog.set("Names", dictionary! { "EmbeddedFiles" => dictionary! { "Names" => vec![attachment.into()] } });
+    doc.save(&src).unwrap();
+    let note = r#"{"1":[{"id":"a","type":"text","text":"GIZLI-NOT"}]}"#;
+    commands::annotate::apply_overlays(&src, None, &edited, Vec::new(), Some(note.into())).unwrap();
+
+    let secrets = |path: &Path| {
+        let mut doc = Document::load(path).unwrap();
+        doc.decompress();
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+        let raw = String::from_utf8_lossy(&raw).into_owned();
+        ["EK", "AF", "XMP", "YAZAR", "JS", "NOT"]
+            .into_iter()
+            .filter(|kind| raw.contains(&format!("GIZLI-{kind}")))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(secrets(&edited), ["EK", "AF", "XMP", "YAZAR", "JS", "NOT"]);
+
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    run(commands::security::sanitize_pdf(path(&edited), path(&out), None, false, false)).unwrap();
+    assert_eq!(secrets(&out), Vec::<&str>::new());
+    assert_eq!(Document::load(&out).unwrap().get_pages().len(), 1);
+}
+
+/// Deleting all annotations of a saved file and saving again removes their
+/// picture and their editable copy, instead of copying the file as it was.
+#[test]
+fn saving_without_annotations_removes_the_old_ones() {
+    let ws = workspace("clear_annotations");
+    let (src, edited, cleared) = (ws.join("src.pdf"), ws.join("edited.pdf"), ws.join("cleared.pdf"));
+    make_pdf(&src, 1);
+    let text = serde_json::json!({ "text": "SILINECEK", "x": 20, "y": 30, "font_size": 12, "color": "#112233" });
+    let overlay = commands::annotate::PageOverlay {
+        page: 1,
+        texts: vec![serde_json::from_value(text).unwrap()],
+        ..Default::default()
+    };
+    let data = r#"{"1":[{"id":"a","type":"text","text":"SILINECEK"}]}"#;
+    commands::annotate::apply_overlays(&src, None, &edited, vec![overlay], Some(data.into())).unwrap();
+    let has_text = |path: &Path| Document::load(path).unwrap().extract_text(&[1]).unwrap().contains("SILINECEK");
+    assert!(has_text(&edited));
+
+    commands::annotate::apply_overlays(&edited, None, &cleared, Vec::new(), Some("{}".into())).unwrap();
+    assert!(!has_text(&cleared));
+    let doc = Document::load(&cleared).unwrap();
+    assert!(!doc.catalog().unwrap().has(b"PDFKit_EditorData"));
+    assert!(!doc.catalog().unwrap().has(b"PDFKit_OverlayStreams"));
 }
 
 #[test]
@@ -849,13 +955,8 @@ fn test_remove_watermark_bytes_in_memory() {
     let bytes = std::fs::read(&src).unwrap();
 
     // Clean via in-memory bytes
-    let cleaned_bytes = run(commands::annotate::remove_watermark_bytes(
-        None,
-        Some(bytes),
-        None,
-        None,
-    ))
-    .unwrap();
+    let cleaned_bytes =
+        commands::annotate::clean_watermark_frame(&frame(serde_json::json!({}), &[&bytes])).unwrap();
 
     assert!(!cleaned_bytes.is_empty());
     let doc = Document::load_mem(&cleaned_bytes).unwrap();
@@ -868,9 +969,9 @@ fn test_remove_watermark_bytes_in_memory() {
 
     // Write cleaned bytes via write_pdf_bytes
     let out_file = ws.join("written_clean.pdf");
-    let write_res = run(commands::annotate::write_pdf_bytes(
-        out_file.to_string_lossy().into_owned(),
-        cleaned_bytes,
+    let write_res = commands::annotate::write_pdf_frame(&frame(
+        serde_json::json!({ "path": out_file }),
+        &[&cleaned_bytes],
     ))
     .unwrap();
 
@@ -1407,16 +1508,17 @@ fn test_redaction_physically_purges_unreferenced_text() {
         png_data,
         replace_page_content: true,
         bbox: None,
+        texts: Vec::new(),
     }];
 
 
-    let res = run(commands::annotate::stamp_page_overlays(
-        src.to_string_lossy().into_owned(),
-        out.to_string_lossy().into_owned(),
+    let res = commands::annotate::apply_overlays(
+        &src,
+        None,
+        &out,
         overlays,
         None,
-        None,
-    ))
+    )
     .unwrap();
 
     assert_eq!(res.total_pages, 1);
@@ -1459,15 +1561,16 @@ fn test_cropped_page_overlay_with_bbox() {
         png_data,
         replace_page_content: false,
         bbox: Some([20.0, 40.0, 50.0, 30.0]),
+        texts: Vec::new(),
     }];
 
-    let res = run(commands::annotate::stamp_page_overlays(
-        src.to_string_lossy().into_owned(),
-        out.to_string_lossy().into_owned(),
+    let res = commands::annotate::apply_overlays(
+        &src,
+        None,
+        &out,
         overlays,
         None,
-        None,
-    ))
+    )
     .unwrap();
 
     assert_eq!(res.total_pages, 1);
@@ -1480,37 +1583,3 @@ fn test_cropped_page_overlay_with_bbox() {
     let content_str = String::from_utf8_lossy(&content);
     assert!(content_str.contains("50.00 0 0 30.00 20.00 40.00 cm"));
 }
-
-#[test]
-fn test_ocr_searchable_layer() {
-    let ws = workspace("ocr_layer");
-    let src = ws.join("src.pdf");
-    make_pdf(&src, 1);
-
-    // Create an image with text "PDFKit"
-    let sample_img = ws.join("sample.png");
-    let img = image::RgbImage::from_pixel(100, 50, image::Rgb([255, 255, 255]));
-    img.save(&sample_img).unwrap();
-
-    let out = ws.join("searchable.pdf");
-    let res = run(commands::ocr::add_searchable_ocr_layer(
-        src.to_string_lossy().into_owned(),
-        out.to_string_lossy().into_owned(),
-        1,
-        sample_img.to_string_lossy().into_owned(),
-    ));
-
-    // If Windows OCR succeeds on this platform, assert document is valid
-    if let Ok(res) = res {
-        assert_eq!(res.total_pages, 1);
-        let check = Document::load(&out).unwrap();
-        let p1_id = check.get_pages()[&1];
-        let content = check.get_page_content(p1_id);
-        let content_str = String::from_utf8_lossy(&content);
-        assert!(content_str.contains("3 Tr"));
-    }
-}
-
-
-
-

@@ -18,6 +18,8 @@ _root = os.path.dirname(_tests_dir)
 if _root not in sys.path:
     sys.path.insert(0, _root)
 
+import tests  # noqa: F401  (adds src-tauri/scripts to sys.path)
+
 import pymupdf
 from pptx import Presentation
 from python_engine.converters.pptx import convert_pdf_to_pptx

@@ -1,7 +1,7 @@
 {
   "name": "pdfkit",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "AGPL-3.0-or-later",
   "author": "Çağdaş Polat <cagdas1128@gmail.com>",
   "type": "module",
@@ -9,6 +9,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "check:i18n": "node scripts/check-i18n.mjs",
+    "check:svelte": "npx --yes -p svelte-check@4.3.4 -p typescript@5.6.3 -p svelte@5.56.9 svelte-check --tsconfig ./tsconfig.json",
     "tauri": "tauri",
     "clean": "cargo clean --manifest-path src-tauri/Cargo.toml",
     "build:app": "tauri build"

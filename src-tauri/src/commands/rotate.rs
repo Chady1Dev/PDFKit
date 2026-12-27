@@ -1,14 +1,15 @@
 use crate::error::PdfError;
+use crate::load::load_pdf;
+use crate::pagetree::{extract_pages, Pick};
 use crate::types::OpResult;
-use lopdf::{Document, Object};
 use std::path::Path;
 
 /// Rotates pages of a PDF by a relative angle.
 ///
 /// - `angle` must be a multiple of 90 (positive = clockwise).
 /// - An empty `pages` list rotates every page.
-/// - Rotation is cumulative: the delta is added to each page's existing
-///   `/Rotate` value and normalized to `0..360`.
+/// - Rotation is cumulative: the delta is added to each page's existing (or
+///   inherited) `/Rotate` value and normalized to `0..360`.
 #[tauri::command]
 pub async fn rotate_pages(
     input: String,
@@ -34,10 +35,7 @@ fn rotate_document(
         return Err(PdfError::InvalidAngle(angle));
     }
 
-    let mut doc = Document::load(input)?;
-    if doc.is_encrypted() {
-        return Err(PdfError::Encrypted);
-    }
+    let doc = load_pdf(input)?;
 
     let page_map = doc.get_pages();
     let page_count = page_map.len() as u32;
@@ -45,36 +43,19 @@ fn rotate_document(
         return Err(PdfError::EmptyOutput);
     }
 
-    let targets: Vec<u32> = if pages.is_empty() {
-        (1..=page_count).collect()
-    } else {
-        pages.to_vec()
-    };
-
-    for page_num in targets {
-        let page_id = *page_map
-            .get(&page_num)
-            .ok_or(PdfError::PageOutOfBounds {
-                page: page_num,
-                page_count,
-            })?;
-
-        let dict = doc.get_dictionary_mut(page_id)?;
-        let current = match dict.get(b"Rotate") {
-            Ok(obj) => obj.as_i64()?,
-            Err(_) => 0,
-        };
-        let next = ((current + angle) % 360 + 360) % 360;
-        dict.set("Rotate", Object::Integer(next));
+    if let Some(&page) = pages.iter().find(|page| !page_map.contains_key(page)) {
+        return Err(PdfError::PageOutOfBounds { page, page_count });
     }
-
-    doc.save(output)?;
+    let picks: Vec<Pick> = page_map
+        .iter()
+        .map(|(number, id)| (*id, if pages.is_empty() || pages.contains(number) { angle } else { 0 }))
+        .collect();
+    extract_pages(&doc, &picks)?.save(output)?;
 
     let result = OpResult {
         outputs: vec![output.to_string_lossy().into_owned()],
         total_pages: page_count,
         total_size_bytes: std::fs::metadata(output)?.len(),
     };
-    drop(doc);
     Ok(result)
 }

@@ -12,6 +12,7 @@
   import { applySelection } from "../selection";
   import { pushToast, pendingFiles } from "../stores";
   import { logActivity } from "../activityStore";
+  import { errorText, msg, t, tr } from "../i18n";
 
   let doc: PdfDocHandle | null = null;
   let items: GridItem[] = [];
@@ -72,7 +73,7 @@
       }));
       selectedIndices = [];
     } catch (e) {
-      pushToast(`Açılamadı: ${e}`, "error");
+      pushToast(tr("Açılamadı: {error}", { error: errorText(e) }), "error");
     }
   }
 
@@ -121,6 +122,9 @@
     let insertPos = remaining.indexOf(targetItem);
     if (insertPos === -1) {
       insertPos = Math.min(targetIndex, remaining.length);
+    } else if (targetIndex > Math.min(...draggedIndices)) {
+      // Moved forwards: take the place of the target, which moves up.
+      insertPos += 1;
     }
 
     const next = [
@@ -144,30 +148,30 @@
 
   async function runSave() {
     if (!doc) return;
-    const output = await save({ filters: [{ name: "PDF", extensions: ["pdf"] }], defaultPath: "duzenlenmis.pdf" });
+    const output = await save({ filters: [{ name: "PDF", extensions: ["pdf"] }], defaultPath: tr("duzenlenmis.pdf") });
     if (!output) return;
     busy = true;
     try {
       const pages = items.map((it) => ({ source_page: it.page, rotate_delta: it.rotation }));
       const result = await organizePdf(doc.path, pages, output);
-      logActivity([baseName(doc.path)], "Organize Edildi", output);
-      pushToast(`Kaydedildi: ${baseName(result.outputs[0])} (${result.total_pages} sayfa)`, "success", {
-        label: "Klasöre Git",
+      logActivity([baseName(doc.path)], msg("Organize Edildi"), output);
+      pushToast(tr("Kaydedildi: {name} ({n} sayfa)", { name: baseName(result.outputs[0]), n: result.total_pages }), "success", {
+        label: tr("Klasöre Git"),
         path: output,
       });
     } catch (e) {
-      pushToast(`Hata: ${e}`, "error");
+      pushToast(tr("Hata: {error}", { error: errorText(e) }), "error");
     } finally {
       busy = false;
     }
   }
 </script>
 
-<ToolHeader title="Organize Et" description="Sayfaları döndürün, sıralayın veya silin · Onay kutusuyla çoklu seçim yapın">
+<ToolHeader title={$t("Organize Et")} description={$t("Sayfaları döndürün, sıralayın veya silin · Onay kutusuyla çoklu seçim yapın")}>
   {#if doc}
     <ActionButton
       variant="ghost"
-      label={selectedIndices.length === items.length && items.length > 0 ? "Seçimi Kaldır" : "Tümünü Seç"}
+      label={selectedIndices.length === items.length && items.length > 0 ? $t("Seçimi Kaldır") : $t("Tümünü Seç")}
       onClick={toggleSelectAll}
     >
       <CheckSquare size={15} />
@@ -179,26 +183,26 @@
         {selectedIndices.length > 1
           ? 'bg-blue-600 text-white hover:bg-blue-500 shadow-blue-500/25 ring-2 ring-blue-500/30'
           : 'bg-zinc-200 text-zinc-700 hover:bg-zinc-300 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700'}"
-      title="Tüm seçimleri iptal et"
+      title={$t("Tüm seçimleri iptal et")}
       on:click={clearAllSelections}
     >
       <X size={15} strokeWidth={2.5} />
-      Seçimleri İptal Et ({selectedIndices.length})
+      {$t("Seçimleri İptal Et ({n})", { n: selectedIndices.length })}
     </button>
-    <ActionButton variant="ghost" label="90° Döndür" disabled={selectedIndices.length === 0} onClick={rotateSelected}>
+    <ActionButton variant="ghost" label={$t("{angle}° Döndür", { angle: 90 })} disabled={selectedIndices.length === 0} onClick={rotateSelected}>
       <RotateCw size={15} />
     </ActionButton>
-    <ActionButton variant="ghost" label="Sil" disabled={selectedIndices.length === 0} onClick={deleteSelected}>
+    <ActionButton variant="ghost" label={$t("Sil")} disabled={selectedIndices.length === 0} onClick={deleteSelected}>
       <Trash2 size={15} />
     </ActionButton>
-    <ActionButton label="Kaydet" {busy} disabled={items.length === 0} onClick={runSave}>
+    <ActionButton label={$t("Kaydet")} {busy} disabled={items.length === 0} onClick={runSave}>
       <Save size={15} />
     </ActionButton>
   {/if}
 </ToolHeader>
 
 {#if !doc}
-  <FileDropzone extensions={["pdf"]} label="Düzenlenecek PDF'i sürükleyin veya seçin" onFiles={load} />
+  <FileDropzone extensions={["pdf"]} label={$t("Düzenlenecek PDF'i sürükleyin veya seçin")} onFiles={load} />
 {:else}
   <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
     <div class="flex items-center gap-2 min-w-0 max-w-full">
@@ -208,10 +212,10 @@
       >
         {formatFileName(baseName(doc.path))}
       </span>
-      <span class="font-semibold text-zinc-700 dark:text-zinc-300 whitespace-nowrap shrink-0">— {items.length} sayfa</span>
+      <span class="font-semibold text-zinc-700 dark:text-zinc-300 whitespace-nowrap shrink-0">— {$t("{n} sayfa", { n: items.length })}</span>
     </div>
     <span class="rounded-md border border-zinc-200 bg-zinc-100/90 px-2.5 py-1 text-xs font-medium text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 whitespace-nowrap shrink-0">
-      {selection.size} seçili
+      {$t("{n} seçili", { n: selection.size })}
     </span>
   </div>
   <ThumbnailGrid
@@ -242,9 +246,8 @@
 
 {#if previewIndex !== null && doc}
   <PreviewModal
-    page={items[previewIndex].page}
-    pageCount={doc.pageCount}
-    rotation={items[previewIndex].rotation}
+    {items}
+    index={previewIndex}
     renderPage={doc.renderPage}
     onClose={() => (previewIndex = null)}
   />

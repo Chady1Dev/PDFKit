@@ -376,9 +376,11 @@ pub struct ComparisonResult {
 pub struct RasterCompareRequest {
     pub left_page: u32,
     pub right_page: u32,
-    /// PNG encoded bytes of left page render.
+    /// PNG encoded bytes of left page render. Travels as a frame blob over the IPC.
+    #[serde(default, skip_serializing)]
     pub left_png: Vec<u8>,
-    /// PNG encoded bytes of right page render.
+    /// PNG encoded bytes of right page render. Travels as a frame blob over the IPC.
+    #[serde(default, skip_serializing)]
     pub right_png: Vec<u8>,
     /// Page point dimensions `[width_pt, height_pt]` of left page.
     pub left_dims_pt: [f64; 2],
@@ -406,6 +408,8 @@ pub struct RasterCompareResult {
     /// Merged visual difference regions in PDF point coordinates (top-left origin).
     pub regions_pt: Vec<BoundingBox>,
     /// PNG encoded heatmap / difference image (if differences exist).
+    /// Travels as a frame blob over the IPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heatmap_png: Option<Vec<u8>>,
 }
 

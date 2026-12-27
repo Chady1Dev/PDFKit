@@ -1,7 +1,7 @@
 use crate::error::PdfError;
-use crate::pdfutil::{materialize_inherited, media_box};
+use crate::load::load_pdf;
+use crate::pagetree::{extract_pages, resolve_named_destinations, Pick};
 use crate::types::OpResult;
-use lopdf::{Dictionary, Document, Object};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -18,8 +18,7 @@ pub struct PageRange {
 /// - An empty `ranges` list means "extract every page into its own file".
 /// - Output file names: `<stem>_p<start>-<end>.pdf` inside `output_dir`.
 ///
-/// Every surviving page gets inheritable attributes materialized, is reparented
-/// to a fresh flat Pages node, and unreachable objects are pruned.
+/// Each file only contains what its own pages need, see [`extract_pages`].
 #[tauri::command]
 pub async fn split_pdf(
     input: String,
@@ -42,12 +41,10 @@ fn split_document(
     ranges: &[PageRange],
     output_dir: &Path,
 ) -> Result<OpResult, PdfError> {
-    let doc = Document::load(input)?;
-    if doc.is_encrypted() {
-        return Err(PdfError::Encrypted);
-    }
+    let mut doc = load_pdf(input)?;
 
-    let page_count = doc.get_pages().len() as u32;
+    let page_map = doc.get_pages();
+    let page_count = page_map.len() as u32;
     if page_count == 0 {
         return Err(PdfError::EmptyOutput);
     }
@@ -80,38 +77,12 @@ fn split_document(
     let mut outputs: Vec<String> = Vec::with_capacity(effective.len());
     let mut total_size_bytes: u64 = 0;
 
+    resolve_named_destinations(&mut doc);
     for range in &effective {
-        let mut part = doc.clone();
-        let page_map = part.get_pages();
-        let new_pages_id = part.new_object_id();
-        let mut kids: Vec<Object> = Vec::with_capacity((range.end - range.start + 1) as usize);
-
-        for p in range.start..=range.end {
-            if let Some(&page_id) = page_map.get(&p) {
-                materialize_inherited(&mut part, page_id)?;
-                let box_values = media_box(&part, page_id);
-                let dict = part.get_dictionary_mut(page_id)?;
-                dict.set(
-                    "MediaBox",
-                    Object::Array(box_values.iter().map(|v| Object::Real(*v as f32)).collect()),
-                );
-                dict.set("Parent", Object::Reference(new_pages_id));
-                kids.push(Object::Reference(page_id));
-            }
-        }
-
-        let count = kids.len() as i64;
-        let new_pages = Dictionary::from_iter(vec![
-            ("Type", Object::Name(b"Pages".to_vec())),
-            ("Kids", Object::Array(kids)),
-            ("Count", Object::Integer(count)),
-        ]);
-        part.objects.insert(new_pages_id, Object::Dictionary(new_pages));
-
-        part.catalog_mut()?
-            .set("Pages", Object::Reference(new_pages_id));
-
-        part.prune_objects();
+        let picks: Vec<Pick> = (range.start..=range.end)
+            .filter_map(|number| Some((*page_map.get(&number)?, 0)))
+            .collect();
+        let mut part = extract_pages(&doc, &picks)?;
         part.compress();
 
         let out_path = output_dir.join(format!("{stem}_p{}-{}.pdf", range.start, range.end));
@@ -122,7 +93,6 @@ fn split_document(
         outputs.push(out_path.to_string_lossy().into_owned());
     }
 
-    drop(doc);
     Ok(OpResult {
         total_pages: page_count,
         total_size_bytes,

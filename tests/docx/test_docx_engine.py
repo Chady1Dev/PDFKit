@@ -17,6 +17,8 @@ _root = os.path.dirname(_tests_dir)
 if _root not in sys.path:
     sys.path.insert(0, _root)
 
+import tests  # noqa: F401  (adds src-tauri/scripts to sys.path)
+
 from docx import Document
 from python_engine.converters.docx import convert_pdf_to_docx
 from tests.test_helpers import create_sample_pdf
@@ -58,6 +60,26 @@ class TestDocxEngine(unittest.TestCase):
         code = convert_pdf_to_docx(self.pdf_path, self.output_docx, pages=[0])
         self.assertEqual(code, 0)
         self.assertTrue(os.path.exists(self.output_docx))
+
+    def test_shaded_table_stays_editable(self):
+        """Lines and shaded rows once made a table look like a diagram, which becomes a picture."""
+        import pymupdf
+
+        rows = [["Ad", "Miktar", "Tutar"], ["Kahve", "2", "300"], ["Seker", "1", "45"], ["Cay", "12", "219"]]
+        with pymupdf.open() as pdf:
+            page = pdf.new_page()
+            for r, row in enumerate(rows):
+                for c, text in enumerate(row):
+                    cell = pymupdf.Rect(72 + c * 120, 100 + r * 24, 192 + c * 120, 124 + r * 24)
+                    page.draw_rect(cell, color=(0, 0, 0), fill=(0.9, 0.9, 1) if r % 2 else None)
+                    page.insert_text((cell.x0 + 6, cell.y0 + 16), text)
+            pdf.save(self.pdf_path)
+        self.assertEqual(convert_pdf_to_docx(self.pdf_path, self.output_docx), 0)
+        with zipfile.ZipFile(self.output_docx, "r") as z:
+            document = z.read("word/document.xml").decode("utf-8")
+        for text in sum(rows, []):
+            self.assertIn(text, document)
+        self.assertNotIn("<pic:pic", document)
 
     def test_docx_invalid_input(self):
         code = convert_pdf_to_docx("non_existent_file.pdf", self.output_docx)

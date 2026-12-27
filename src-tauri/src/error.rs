@@ -9,45 +9,61 @@ pub enum PdfError {
     #[error("{}", format_io_error(.0))]
     Io(#[from] std::io::Error),
 
-    #[error("PDF error: {0}")]
+    #[error("PDF işlenemedi: {0}")]
     Lopdf(#[from] lopdf::Error),
 
-    #[error("ZIP error: {0}")]
+    #[error("Dosya bozuk veya geçerli bir PDF değil.")]
+    Damaged,
+
+    #[error("Office dosyası oluşturulamadı: {0}")]
     Zip(#[from] zip::result::ZipError),
 
-    #[error("document is password-protected")]
+    // The UI recognises these two by the word "parola", see `isPasswordError` in api.ts.
+    #[error("Belge parola korumalı.")]
     Encrypted,
 
-    #[error("wrong password")]
+    #[error("Parola yanlış.")]
     WrongPassword,
 
-    #[error("invalid page range: start {start}, end {end}, page count {page_count}")]
+    #[error("Bu belgenin eski tür şifrelemesi bu parolayla çözülemiyor. Açılış parolasını deneyin; parolada Türkçe harf varsa şifreyi başka bir programla kaldırın.")]
+    UnsupportedPassword,
+
+    #[error("Geçersiz sayfa aralığı: {start}-{end} (belgenin sayfa sayısı: {page_count}).")]
     InvalidRange {
         start: u32,
         end: u32,
         page_count: u32,
     },
 
-    #[error("invalid rotation angle {0}; allowed: 90, 180, 270, -90, -180, -270")]
+    #[error("Geçersiz döndürme açısı: {0}.")]
     InvalidAngle(i64),
 
-    #[error("page {page} does not exist (document has {page_count} pages)")]
+    #[error("Belgede {page}. sayfa yok (sayfa sayısı: {page_count}).")]
     PageOutOfBounds { page: u32, page_count: u32 },
 
-    #[error("at least {0} input files are required")]
+    #[error("En az {0} dosya gerekli.")]
     NotEnoughInputs(usize),
 
-    #[error("no valid pages to write")]
+    #[error("Yazılacak geçerli sayfa yok.")]
     EmptyOutput,
 
-    #[error("image decode error: {0}")]
+    #[error("Görsel açılamadı: {0}")]
     Image(String),
 
-    #[error("background task failed: {0}")]
+    #[error("İşlem beklenmedik şekilde durdu: {0}")]
     TaskJoin(String),
 
     #[error("{0}")]
     Custom(String),
+}
+
+impl PdfError {
+    /// Says which of several input files the error is about. The UI translates
+    /// the part after the name, see `translate` in i18n/index.ts.
+    pub fn in_file(self, path: &std::path::Path) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Self::Custom(format!("\"{name}\": {self}"))
+    }
 }
 
 impl Serialize for PdfError {

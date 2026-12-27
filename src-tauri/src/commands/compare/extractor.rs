@@ -169,24 +169,15 @@ pub fn extract_document_with_password(
         )));
     }
 
-    let doc = if let Some(pw) = password.filter(|s| !s.is_empty()) {
-        Document::load_with_password(path, pw).map_err(|_| PdfError::WrongPassword)?
-    } else {
-        let loaded = Document::load(path).map_err(|e| {
-            PdfError::Custom(format!(
-                "PDF dosyası okunamadı veya bozuk ({}): {}",
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("bilinmeyen"),
-                e
-            ))
-        })?;
-        if loaded.is_encrypted() {
-            Document::load_with_password(path, "").map_err(|_| PdfError::Encrypted)?
-        } else {
-            loaded
-        }
-    };
+    let password = password.filter(|s| !s.is_empty());
+    let doc = crate::load::load_pdf_bytes(&std::fs::read(path)?, password).map_err(|e| match e {
+        PdfError::Encrypted | PdfError::WrongPassword => e,
+        e => PdfError::Custom(format!(
+            "PDF dosyası okunamadı veya bozuk ({}): {}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("bilinmeyen"),
+            e
+        )),
+    })?;
 
     let pages_map = doc.get_pages();
     if pages_map.is_empty() {

@@ -1,12 +1,15 @@
+use crate::commands::annotate::{save_document, strip_pdfkit_overlays};
 use crate::commands::images::build_image_xobject;
 use crate::error::PdfError;
+use crate::fonts::{embed_unicode_font, system_font, TrueTypeInfo};
+use crate::ipc::Frame;
+use crate::load::{load_pdf, load_pdf_bytes};
 use crate::types::{FormField, OpResult};
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
 use lopdf::{Document, Object, ObjectId};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Write;
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use tauri::ipc::{Request, Response};
 
 /// Lists the AcroForm fields of a PDF (name, type, current value).
 #[tauri::command]
@@ -30,6 +33,38 @@ pub async fn fill_form(
     })
     .await
     .map_err(|e| PdfError::TaskJoin(e.to_string()))?
+}
+
+/// Fills form fields without touching any file and returns the document. The
+/// editor puts its annotations on top of it, or draws a page for redaction.
+#[tauri::command]
+pub async fn fill_form_bytes(request: Request<'_>) -> Result<Response, PdfError> {
+    let frame = Frame::from_request(&request)?;
+    tauri::async_runtime::spawn_blocking(move || fill_form_frame(&frame).map(Response::new))
+        .await
+        .map_err(|e| PdfError::TaskJoin(e.to_string()))?
+}
+
+#[derive(Debug, Deserialize)]
+struct FillFormMeta {
+    input: String,
+    values: HashMap<String, String>,
+}
+
+/// Blob: optionally the document itself, which replaces the file at `input`.
+pub fn fill_form_frame(frame: &Frame) -> Result<Vec<u8>, PdfError> {
+    let meta: FillFormMeta = frame.meta()?;
+    let (_, document) = frame.blobs_and_optional(0)?;
+    let mut doc = match document {
+        Some(bytes) => load_pdf_bytes(bytes, None)?,
+        None => load_pdf(Path::new(&meta.input))?,
+    };
+    // The editor shows the page without the annotations saved in it.
+    strip_pdfkit_overlays(&mut doc);
+    fill_document(&mut doc, &meta.values)?;
+    let mut out = Vec::new();
+    doc.save_to(&mut out)?;
+    Ok(out)
 }
 
 /// Stamps an image (e.g. a scanned signature) onto a page at a rectangle
@@ -105,264 +140,6 @@ pub fn decode_pdf_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
-    if offset + 2 <= data.len() {
-        Some(u16::from_be_bytes([data[offset], data[offset + 1]]))
-    } else {
-        None
-    }
-}
-
-fn read_i16(data: &[u8], offset: usize) -> Option<i16> {
-    if offset + 2 <= data.len() {
-        Some(i16::from_be_bytes([data[offset], data[offset + 1]]))
-    } else {
-        None
-    }
-}
-
-fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
-    if offset + 4 <= data.len() {
-        Some(u32::from_be_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]))
-    } else {
-        None
-    }
-}
-
-fn find_table<'a>(ttf: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
-    let num_tables = read_u16(ttf, 4)? as usize;
-    for i in 0..num_tables {
-        let entry_off = 12 + i * 16;
-        if entry_off + 16 > ttf.len() {
-            return None;
-        }
-        if &ttf[entry_off..entry_off + 4] == tag {
-            let offset = read_u32(ttf, entry_off + 8)? as usize;
-            let length = read_u32(ttf, entry_off + 12)? as usize;
-            if offset + length <= ttf.len() {
-                return Some(&ttf[offset..offset + length]);
-            }
-        }
-    }
-    None
-}
-
-#[derive(Clone)]
-struct CmapFormat4 {
-    seg_count: usize,
-    end_codes: Vec<u16>,
-    start_codes: Vec<u16>,
-    id_deltas: Vec<i16>,
-    id_range_offsets: Vec<u16>,
-    id_range_offsets_base: usize,
-    subtable_data: Vec<u8>,
-}
-
-impl CmapFormat4 {
-    fn parse(subtable: &[u8]) -> Option<Self> {
-        let format = read_u16(subtable, 0)?;
-        if format != 4 {
-            return None;
-        }
-        let seg_count_x2 = read_u16(subtable, 6)? as usize;
-        let seg_count = seg_count_x2 / 2;
-        if seg_count == 0 {
-            return None;
-        }
-
-        let mut end_codes = Vec::with_capacity(seg_count);
-        for i in 0..seg_count {
-            end_codes.push(read_u16(subtable, 14 + i * 2)?);
-        }
-
-        let start_codes_off = 16 + seg_count * 2;
-        let mut start_codes = Vec::with_capacity(seg_count);
-        for i in 0..seg_count {
-            start_codes.push(read_u16(subtable, start_codes_off + i * 2)?);
-        }
-
-        let id_deltas_off = 16 + seg_count * 4;
-        let mut id_deltas = Vec::with_capacity(seg_count);
-        for i in 0..seg_count {
-            id_deltas.push(read_i16(subtable, id_deltas_off + i * 2)?);
-        }
-
-        let id_range_offsets_base = 16 + seg_count * 6;
-        let mut id_range_offsets = Vec::with_capacity(seg_count);
-        for i in 0..seg_count {
-            id_range_offsets.push(read_u16(subtable, id_range_offsets_base + i * 2)?);
-        }
-
-        Some(Self {
-            seg_count,
-            end_codes,
-            start_codes,
-            id_deltas,
-            id_range_offsets,
-            id_range_offsets_base,
-            subtable_data: subtable.to_vec(),
-        })
-    }
-
-    fn char_to_gid(&self, c: char) -> u16 {
-        let code = c as u32;
-        if code > 0xFFFF {
-            return 0;
-        }
-        let code16 = code as u16;
-        for i in 0..self.seg_count {
-            if self.end_codes[i] >= code16 {
-                if self.start_codes[i] <= code16 {
-                    let range_offset = self.id_range_offsets[i];
-                    if range_offset == 0 {
-                        return ((code16 as i32 + self.id_deltas[i] as i32) & 0xFFFF) as u16;
-                    } else {
-                        let offset = self.id_range_offsets_base
-                            + i * 2
-                            + range_offset as usize
-                            + (code16 - self.start_codes[i]) as usize * 2;
-                        if let Some(val) = read_u16(&self.subtable_data, offset) {
-                            if val != 0 {
-                                return ((val as i32 + self.id_deltas[i] as i32) & 0xFFFF) as u16;
-                            }
-                        }
-                        return 0;
-                    }
-                } else {
-                    return 0;
-                }
-            }
-        }
-        0
-    }
-}
-
-pub struct TrueTypeInfo {
-    pub font_bytes: Vec<u8>,
-    pub units_per_em: u16,
-    pub ascent: i16,
-    pub descent: i16,
-    pub cap_height: i16,
-    pub bbox: [i16; 4],
-    pub num_hmetrics: usize,
-    pub hmtx_data: Vec<u8>,
-    cmap4: CmapFormat4,
-}
-
-impl TrueTypeInfo {
-    pub fn parse(bytes: Vec<u8>) -> Option<Self> {
-        let head = find_table(&bytes, b"head")?;
-        let units_per_em = read_u16(head, 18).unwrap_or(2048);
-        let bbox = [
-            read_i16(head, 36).unwrap_or(-665),
-            read_i16(head, 38).unwrap_or(-325),
-            read_i16(head, 40).unwrap_or(2000),
-            read_i16(head, 42).unwrap_or(1006),
-        ];
-
-        let hhea = find_table(&bytes, b"hhea")?;
-        let ascent = read_i16(hhea, 4).unwrap_or(1854);
-        let descent = read_i16(hhea, 6).unwrap_or(-434);
-        let num_hmetrics = read_u16(hhea, 34).unwrap_or(0) as usize;
-
-        let cap_height = if let Some(os2) = find_table(&bytes, b"OS/2") {
-            read_i16(os2, 88).unwrap_or(716)
-        } else {
-            716
-        };
-
-        let hmtx = find_table(&bytes, b"hmtx")?.to_vec();
-
-        let cmap = find_table(&bytes, b"cmap")?;
-        let num_tables = read_u16(cmap, 2)? as usize;
-        let mut cmap4 = None;
-        for i in 0..num_tables {
-            let entry_off = 4 + i * 8;
-            let plat_id = read_u16(cmap, entry_off)?;
-            let enc_id = read_u16(cmap, entry_off + 2)?;
-            let sub_off = read_u32(cmap, entry_off + 4)? as usize;
-            if sub_off < cmap.len() {
-                let fmt = read_u16(cmap, sub_off)?;
-                if fmt == 4 {
-                    if let Some(parsed) = CmapFormat4::parse(&cmap[sub_off..]) {
-                        if plat_id == 3 && enc_id == 1 {
-                            cmap4 = Some(parsed);
-                            break;
-                        } else if cmap4.is_none() {
-                            cmap4 = Some(parsed);
-                        }
-                    }
-                }
-            }
-        }
-
-        let cmap4 = cmap4?;
-
-        Some(Self {
-            font_bytes: bytes,
-            units_per_em,
-            ascent,
-            descent,
-            cap_height,
-            bbox,
-            num_hmetrics,
-            hmtx_data: hmtx,
-            cmap4,
-        })
-    }
-
-    pub fn char_to_gid(&self, c: char) -> u16 {
-        self.cmap4.char_to_gid(c)
-    }
-
-    pub fn gid_width(&self, gid: u16) -> i64 {
-        let gid_idx = gid as usize;
-        let adv = if gid_idx < self.num_hmetrics {
-            read_u16(&self.hmtx_data, gid_idx * 4).unwrap_or(1000)
-        } else if self.num_hmetrics > 0 {
-            read_u16(&self.hmtx_data, (self.num_hmetrics - 1) * 4).unwrap_or(1000)
-        } else {
-            1000
-        };
-        let upm = if self.units_per_em > 0 {
-            self.units_per_em as i64
-        } else {
-            2048
-        };
-        (adv as i64 * 1000) / upm
-    }
-}
-
-pub fn load_system_truetype_font() -> Option<TrueTypeInfo> {
-    let candidate_paths = [
-        // Windows
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\calibri.ttf",
-        // Linux
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-        // macOS
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/Library/Fonts/Arial.ttf",
-    ];
-
-    for path in candidate_paths {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Some(info) = TrueTypeInfo::parse(bytes) {
-                return Some(info);
-            }
-        }
-    }
-    None
-}
-
 /// Configures AcroForm Default Resources (/DR) with an embedded Type 0 / Identity-H TrueType font
 /// or WinAnsiEncoding fallback.
 ///
@@ -377,149 +154,10 @@ fn ensure_acroform_setup(
     let mut font_dict = lopdf::Dictionary::new();
 
     if let Some(info) = font_info {
-        // 1. Embed compressed TrueType FontFile2
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder
-            .write_all(&info.font_bytes)
-            .map_err(|e| PdfError::TaskJoin(e.to_string()))?;
-        let compressed_font = encoder
-            .finish()
-            .map_err(|e| PdfError::TaskJoin(e.to_string()))?;
-
-        let mut font_file_dict = lopdf::Dictionary::new();
-        font_file_dict.set("Length", Object::Integer(compressed_font.len() as i64));
-        font_file_dict.set("Length1", Object::Integer(info.font_bytes.len() as i64));
-        font_file_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
-        let font_file_id = doc.add_object(Object::Stream(lopdf::Stream::new(
-            font_file_dict,
-            compressed_font,
-        )));
-
-        // 2. Build FontDescriptor
-        let upm = if info.units_per_em > 0 {
-            info.units_per_em as i64
-        } else {
-            2048
-        };
-        let ascent_scaled = (info.ascent as i64 * 1000) / upm;
-        let descent_scaled = (info.descent as i64 * 1000) / upm;
-        let cap_scaled = (info.cap_height as i64 * 1000) / upm;
-        let bbox_scaled = [
-            (info.bbox[0] as i64 * 1000) / upm,
-            (info.bbox[1] as i64 * 1000) / upm,
-            (info.bbox[2] as i64 * 1000) / upm,
-            (info.bbox[3] as i64 * 1000) / upm,
-        ];
-
-        let mut fd = lopdf::Dictionary::new();
-        fd.set("Type", Object::Name(b"FontDescriptor".to_vec()));
-        fd.set("FontName", Object::Name(b"Arial".to_vec()));
-        fd.set("Flags", Object::Integer(32));
-        fd.set(
-            "FontBBox",
-            Object::Array(vec![
-                Object::Integer(bbox_scaled[0]),
-                Object::Integer(bbox_scaled[1]),
-                Object::Integer(bbox_scaled[2]),
-                Object::Integer(bbox_scaled[3]),
-            ]),
-        );
-        fd.set("ItalicAngle", Object::Integer(0));
-        fd.set("Ascent", Object::Integer(ascent_scaled));
-        fd.set("Descent", Object::Integer(descent_scaled));
-        fd.set("CapHeight", Object::Integer(cap_scaled));
-        fd.set("StemV", Object::Integer(80));
-        fd.set("FontFile2", Object::Reference(font_file_id));
-        let fd_id = doc.add_object(Object::Dictionary(fd));
-
-        // 3. Gather all required glyph IDs and build /W array
-        let mut all_chars = BTreeSet::new();
-        for c in ' '..='~' {
-            all_chars.insert(c);
-        }
-        for c in "ÇçĞğİıÖöŞşÜü".chars() {
-            all_chars.insert(c);
-        }
-        for c in used_chars {
-            all_chars.insert(*c);
-        }
-
-        let mut gid_map: BTreeMap<u16, char> = BTreeMap::new();
-        for c in all_chars {
-            let gid = info.char_to_gid(c);
-            if gid != 0 {
-                gid_map.entry(gid).or_insert(c);
-            }
-        }
-
-        let mut w_array = Vec::new();
-        for (gid, _) in &gid_map {
-            let w = info.gid_width(*gid);
-            w_array.push(Object::Integer(*gid as i64));
-            w_array.push(Object::Array(vec![Object::Integer(w)]));
-        }
-
-        // 4. Build CIDFontType2 dictionary
-        let mut csi = lopdf::Dictionary::new();
-        csi.set("Registry", Object::string_literal("Adobe"));
-        csi.set("Ordering", Object::string_literal("Identity"));
-        csi.set("Supplement", Object::Integer(0));
-
-        let mut cid = lopdf::Dictionary::new();
-        cid.set("Type", Object::Name(b"Font".to_vec()));
-        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
-        cid.set("BaseFont", Object::Name(b"Arial".to_vec()));
-        cid.set("CIDSystemInfo", Object::Dictionary(csi));
-        cid.set("FontDescriptor", Object::Reference(fd_id));
-        cid.set("CIDToGIDMap", Object::Name(b"Identity".to_vec()));
-        cid.set("DW", Object::Integer(1000));
-        cid.set("W", Object::Array(w_array));
-        let cid_id = doc.add_object(Object::Dictionary(cid));
-
-        // 5. Build /ToUnicode CMap stream
-        let mut cmap_content = String::from(
-            "/CIDInit /ProcSet findresource begin\n\
-             12 dict begin\n\
-             begincmap\n\
-             /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
-             /CMapName /Custom-ToUnicode def\n\
-             /CMapType 2 def\n\
-             1 begincodespacerange\n\
-             <0000> <FFFF>\n\
-             endcodespacerange\n",
-        );
-
-        let entries: Vec<(u16, char)> = gid_map.into_iter().collect();
-        for chunk in entries.chunks(100) {
-            cmap_content.push_str(&format!("{} beginbfchar\n", chunk.len()));
-            for (gid, c) in chunk {
-                cmap_content.push_str(&format!("<{:04X}> <{:04X}>\n", gid, *c as u32));
-            }
-            cmap_content.push_str("endbfchar\n");
-        }
-        cmap_content.push_str(
-            "endcmap\n\
-             CMapName currentdict /CMap defineresource pop\n\
-             end\n\
-             end\n",
-        );
-
-        let to_unicode_stream =
-            lopdf::Stream::new(lopdf::Dictionary::new(), cmap_content.into_bytes());
-        let to_unicode_id = doc.add_object(Object::Stream(to_unicode_stream));
-
-        // 6. Build root Type0 Font
-        let mut type0 = lopdf::Dictionary::new();
-        type0.set("Type", Object::Name(b"Font".to_vec()));
-        type0.set("Subtype", Object::Name(b"Type0".to_vec()));
-        type0.set("BaseFont", Object::Name(b"Arial".to_vec()));
-        type0.set("Encoding", Object::Name(b"Identity-H".to_vec()));
-        type0.set(
-            "DescendantFonts",
-            Object::Array(vec![Object::Reference(cid_id)]),
-        );
-        type0.set("ToUnicode", Object::Reference(to_unicode_id));
-        let type0_id = doc.add_object(Object::Dictionary(type0));
+        let mut chars: BTreeSet<char> = (' '..='~').collect();
+        chars.extend("ÇçĞğİıÖöŞşÜü".chars());
+        chars.extend(used_chars);
+        let type0_id = embed_unicode_font(doc, info, &chars)?;
 
         // Map all standard font names to this Unicode Type 0 font
         for font_name in &[
@@ -764,109 +402,146 @@ fn deref_obj<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Object> {
     }
 }
 
-fn get_appearance_states(doc: &Document, dict: &lopdf::Dictionary) -> Vec<String> {
-    let mut states = Vec::new();
-    if let Ok(ap_obj) = dict.get(b"AP") {
-        if let Some(ap_resolved) = deref_obj(doc, ap_obj) {
-            if let Ok(ap_dict) = ap_resolved.as_dict() {
-                if let Ok(n_obj) = ap_dict.get(b"N") {
-                    if let Some(n_resolved) = deref_obj(doc, n_obj) {
-                        if let Ok(n_dict) = n_resolved.as_dict() {
-                            for (k, _) in n_dict.iter() {
-                                let key_str = String::from_utf8_lossy(k).into_owned();
-                                if key_str != "Off" && !states.contains(&key_str) {
-                                    states.push(key_str);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    states
-}
-
-fn get_opt_strings(doc: &Document, dict: &lopdf::Dictionary) -> Vec<String> {
-    let mut options = Vec::new();
-    if let Ok(opt_obj) = dict.get(b"Opt") {
-        if let Some(opt_resolved) = deref_obj(doc, opt_obj) {
-            if let Ok(opt_arr) = opt_resolved.as_array() {
-                for item in opt_arr {
-                    if let Some(item_res) = deref_obj(doc, item) {
-                        match item_res {
-                            Object::String(bytes, _) => {
-                                options.push(decode_pdf_string(bytes));
-                            }
-                            Object::Array(pair) if !pair.is_empty() => {
-                                let label_obj = pair.get(1).unwrap_or(&pair[0]);
-                                if let Some(lbl_res) = deref_obj(doc, label_obj) {
-                                    if let Object::String(bytes, _) = lbl_res {
-                                        options.push(decode_pdf_string(bytes));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
-    options
-}
-
-pub fn field_ids(doc: &Document) -> Vec<ObjectId> {
-    let mut out = Vec::new();
-    let Ok(catalog) = doc.catalog() else { return out };
-    let Ok(acro_obj) = catalog.get(b"AcroForm") else { return out };
-    let Ok((_, acro)) = doc.dereference(acro_obj) else { return out };
-    let Ok(acro_dict) = acro.as_dict() else { return out };
-    let Ok(Object::Array(fields)) = acro_dict.get(b"Fields") else {
-        return out;
+/// Names of the "on" states that a button has pictures for.
+fn get_appearance_states(doc: &Document, dict: &lopdf::Dictionary) -> Vec<Vec<u8>> {
+    let states = || {
+        let appearance = deref_obj(doc, dict.get(b"AP").ok()?)?.as_dict().ok()?;
+        deref_obj(doc, appearance.get(b"N").ok()?)?.as_dict().ok()
     };
-    for f in fields {
-        collect_field_ids(doc, f, &mut out);
+    states()
+        .into_iter()
+        .flat_map(|states| states.iter())
+        .map(|(name, _)| name.clone())
+        .filter(|name| name != b"Off")
+        .collect()
+}
+
+/// The choices of a list as (value stored in the file, text shown to the user).
+fn get_options(doc: &Document, id: ObjectId) -> Vec<(String, String)> {
+    let text = |obj: &Object| match deref_obj(doc, obj) {
+        Some(Object::String(bytes, _)) => Some(decode_pdf_string(bytes)),
+        _ => None,
+    };
+    let Some(Object::Array(items)) = inherited(doc, id, b"Opt") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match deref_obj(doc, item)? {
+            Object::Array(pair) => {
+                let value = text(pair.first()?)?;
+                let label = pair.get(1).and_then(text).unwrap_or_else(|| value.clone());
+                Some((value, label))
+            }
+            _ => text(item).map(|label| (label.clone(), label)),
+        })
+        .collect()
+}
+
+/// Deeper than any real form; protects from files whose parents form a circle.
+const MAX_FIELD_DEPTH: usize = 32;
+
+/// The field and everything above it, up to the root of its tree.
+fn field_chain(doc: &Document, id: ObjectId) -> impl Iterator<Item = &lopdf::Dictionary> {
+    let parent = |dict: &&lopdf::Dictionary| {
+        let id = dict.get(b"Parent").ok()?.as_reference().ok()?;
+        doc.get_dictionary(id).ok()
+    };
+    std::iter::successors(doc.get_dictionary(id).ok(), parent).take(MAX_FIELD_DEPTH)
+}
+
+/// A property that a field may leave to the fields above it: type, flags, value...
+fn inherited<'a>(doc: &'a Document, id: ObjectId, key: &[u8]) -> Option<&'a Object> {
+    field_chain(doc, id).find_map(|dict| dict.get(key).ok()).and_then(|obj| deref_obj(doc, obj))
+}
+
+/// The full name, such as `person.address.city`. pdf.js uses the same one.
+fn field_name(doc: &Document, id: ObjectId) -> String {
+    let mut parts: Vec<String> = field_chain(doc, id)
+        .filter_map(|dict| match dict.get(b"T").ok().and_then(|obj| deref_obj(doc, obj)) {
+            Some(Object::String(bytes, _)) => Some(decode_pdf_string(bytes)),
+            _ => None,
+        })
+        .collect();
+    parts.reverse();
+    parts.join(".")
+}
+
+fn field_flags(doc: &Document, id: ObjectId) -> u32 {
+    inherited(doc, id, b"Ff").and_then(|obj| obj.as_i64().ok()).unwrap_or(0) as u32
+}
+
+fn field_kind(doc: &Document, id: ObjectId) -> String {
+    match inherited(doc, id, b"FT") {
+        Some(Object::Name(name)) => String::from_utf8_lossy(name).into_owned(),
+        _ => "Tx".to_string(),
+    }
+}
+
+/// Font, size and colour of the text in a field.
+fn field_appearance(doc: &Document, id: ObjectId) -> Option<String> {
+    let form = || {
+        let form = deref_obj(doc, doc.catalog().ok()?.get(b"AcroForm").ok()?)?;
+        deref_obj(doc, form.as_dict().ok()?.get(b"DA").ok()?)
+    };
+    match inherited(doc, id, b"DA").or_else(form) {
+        Some(Object::String(bytes, _)) => Some(decode_pdf_string(bytes)),
+        _ => None,
+    }
+}
+
+/// The places where a field is shown: the field itself, or its nameless kids.
+fn field_widgets(doc: &Document, id: ObjectId) -> Vec<ObjectId> {
+    let kids = doc.get_dictionary(id).ok().and_then(|dict| dict.get(b"Kids").ok());
+    match kids.and_then(|obj| deref_obj(doc, obj)) {
+        Some(Object::Array(kids)) if !kids.is_empty() => {
+            kids.iter().filter_map(|kid| kid.as_reference().ok()).collect()
+        }
+        _ => vec![id],
+    }
+}
+
+/// All fields that can have a value. Fields that only group others are left out.
+pub fn field_ids(doc: &Document) -> Vec<ObjectId> {
+    let fields = || {
+        let form = deref_obj(doc, doc.catalog().ok()?.get(b"AcroForm").ok()?)?;
+        deref_obj(doc, form.as_dict().ok()?.get(b"Fields").ok()?)?.as_array().ok()
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for field in fields().into_iter().flatten() {
+        collect_field_ids(doc, field, &mut seen, &mut out);
     }
     out
 }
 
-fn collect_field_ids(doc: &Document, obj: &Object, out: &mut Vec<ObjectId>) {
-    if let Ok((Some(id), resolved)) = doc.dereference(obj) {
-        if let Ok(dict) = resolved.as_dict() {
-            if dict.get(b"T").is_ok() {
-                out.push(id);
-            }
-            // Fields can nest via /Kids — walk one structure recursively.
-            if let Ok(Object::Array(kids)) = dict.get(b"Kids") {
-                for kid in kids {
-                    collect_field_ids(doc, kid, out);
-                }
-            }
+fn collect_field_ids(doc: &Document, obj: &Object, seen: &mut HashSet<ObjectId>, out: &mut Vec<ObjectId>) {
+    let Ok(id) = obj.as_reference() else { return };
+    let Ok(dict) = doc.get_dictionary(id) else { return };
+    if seen.len() > 200_000 || !seen.insert(id) {
+        return;
+    }
+    let kids = match dict.get(b"Kids").ok().and_then(|kids| deref_obj(doc, kids)) {
+        Some(Object::Array(kids)) => kids.as_slice(),
+        _ => &[],
+    };
+    let is_field = |kid: &Object| {
+        deref_obj(doc, kid).and_then(|kid| kid.as_dict().ok()).is_some_and(|kid| kid.has(b"T"))
+    };
+    if kids.iter().any(is_field) {
+        for kid in kids {
+            collect_field_ids(doc, kid, seen, out);
         }
+    } else if dict.has(b"T") {
+        out.push(id);
     }
 }
 
 fn read_field(doc: &Document, id: ObjectId) -> Option<FormField> {
-    let dict = doc.get_dictionary(id).ok()?;
-    let name = match dict.get(b"T").ok()? {
-        Object::String(bytes, _) => decode_pdf_string(bytes),
-        _ => return None,
-    };
-
-    let raw_ft = match dict.get(b"FT").ok() {
-        Some(Object::Name(n)) => String::from_utf8_lossy(n).into_owned(),
-        _ => "Tx".to_string(),
-    };
-
-    let ff = dict
-        .get(b"Ff")
-        .ok()
-        .and_then(|o| match o {
-            Object::Integer(i) => Some(*i as u32),
-            _ => None,
-        })
-        .unwrap_or(0);
+    doc.get_dictionary(id).ok()?;
+    let name = field_name(doc, id);
+    let raw_ft = field_kind(doc, id);
+    let ff = field_flags(doc, id);
 
     let read_only = (ff & 1) != 0;
     let is_pushbutton = (ff & (1 << 16)) != 0;
@@ -875,23 +550,17 @@ fn read_field(doc: &Document, id: ObjectId) -> Option<FormField> {
     let is_password = (ff & (1 << 13)) != 0;
     let is_combo = (ff & (1 << 17)) != 0;
 
-    let mut states = get_appearance_states(doc, dict);
-    let has_kids = if let Ok(Object::Array(kids)) = dict.get(b"Kids") {
-        for kid in kids {
-            if let Some(kid_res) = deref_obj(doc, kid) {
-                if let Ok(kid_dict) = kid_res.as_dict() {
-                    for s in get_appearance_states(doc, kid_dict) {
-                        if !states.contains(&s) {
-                            states.push(s);
-                        }
-                    }
-                }
+    let widgets = field_widgets(doc, id);
+    let has_kids = widgets != [id];
+    let mut states: Vec<String> = Vec::new();
+    for widget in &widgets {
+        for state in doc.get_dictionary(*widget).map(|dict| get_appearance_states(doc, dict)).unwrap_or_default() {
+            let state = String::from_utf8_lossy(&state).into_owned();
+            if !states.contains(&state) {
+                states.push(state);
             }
         }
-        !kids.is_empty()
-    } else {
-        false
-    };
+    }
 
     let (canonical_type, options, export_value) = match raw_ft.as_str() {
         "Btn" => {
@@ -919,7 +588,7 @@ fn read_field(doc: &Document, id: ObjectId) -> Option<FormField> {
             }
         }
         "Ch" => {
-            let opts = get_opt_strings(doc, dict);
+            let opts = get_options(doc, id).into_iter().map(|(_, label)| label).collect();
             if is_combo {
                 ("choice".to_string(), opts, None)
             } else {
@@ -930,11 +599,16 @@ fn read_field(doc: &Document, id: ObjectId) -> Option<FormField> {
         _ => ("text".to_string(), Vec::new(), None),
     };
 
-    let mut value = match dict.get(b"V").ok() {
+    let mut value = match inherited(doc, id, b"V") {
         Some(Object::String(bytes, _)) => decode_pdf_string(bytes),
         Some(Object::Name(n)) => String::from_utf8_lossy(n).into_owned(),
         _ => String::new(),
     };
+    if raw_ft == "Ch" {
+        if let Some((_, label)) = get_options(doc, id).into_iter().find(|(stored, _)| *stored == value) {
+            value = label;
+        }
+    }
 
     if canonical_type == "checkbox" {
         if value.is_empty() || value == "Off" || value == "/" {
@@ -955,7 +629,7 @@ fn read_field(doc: &Document, id: ObjectId) -> Option<FormField> {
 }
 
 fn collect_fields(input: &Path) -> Result<Vec<FormField>, PdfError> {
-    let doc = Document::load(input)?;
+    let doc = load_pdf(input)?;
     let fields = field_ids(&doc)
         .iter()
         .filter_map(|id| read_field(&doc, *id))
@@ -1122,11 +796,7 @@ fn create_text_appearance_stream(
                 if cur_y < 0.0 {
                     break;
                 }
-                let mut hex_parts = String::new();
-                for ch in line.chars() {
-                    let gid = info.char_to_gid(ch);
-                    hex_parts.push_str(&format!("{:04X}", gid));
-                }
+                let hex_parts = info.glyph_hex(line);
                 text_ops.push_str(&format!(
                     "BT\n/{stream_font_name} {font_size:.2} Tf\n{color_ops}\n2.00 {cur_y:.2} Td\n<{hex_parts}> Tj\nET\n"
                 ));
@@ -1136,11 +806,7 @@ fn create_text_appearance_stream(
         } else {
             let x_offset = 2.0;
             let y_offset = ((h - font_size) / 2.0 + font_size * 0.15).max(1.5);
-            let mut hex_parts = String::new();
-            for ch in value.chars() {
-                let gid = info.char_to_gid(ch);
-                hex_parts.push_str(&format!("{:04X}", gid));
-            }
+            let hex_parts = info.glyph_hex(value);
             format!(
                 "/Tx BMC\nq\n1 1 {clip_w:.2} {clip_h:.2} re\nW*\nn\nBT\n/{stream_font_name} {font_size:.2} Tf\n{color_ops}\n{x_offset:.2} {y_offset:.2} Td\n<{hex_parts}> Tj\nET\nQ\nEMC"
             )
@@ -1197,9 +863,24 @@ fn fill_fields(
     values: &HashMap<String, String>,
 ) -> Result<OpResult, PdfError> {
     crate::pdfutil::validate_output_path(output, &["pdf"])?;
-    let mut doc = Document::load(input)?;
-    let font_info = load_system_truetype_font();
-    let ids = field_ids(&doc);
+    let mut doc = load_pdf(input)?;
+    fill_document(&mut doc, values)?;
+    let total_pages = doc.get_pages().len() as u32;
+    save_document(&mut doc, output)?;
+    Ok(OpResult {
+        outputs: vec![output.to_string_lossy().into_owned()],
+        total_pages,
+        total_size_bytes: std::fs::metadata(output)?.len(),
+    })
+}
+
+/// Sets the values of the named fields and draws them.
+fn fill_document(doc: &mut Document, values: &HashMap<String, String>) -> Result<(), PdfError> {
+    if doc.is_encrypted() {
+        return Err(PdfError::Encrypted);
+    }
+    let font_info = system_font();
+    let ids = field_ids(doc);
 
     // Collect all characters needed across values and existing fields
     let mut used_chars = HashSet::new();
@@ -1209,235 +890,121 @@ fn fill_fields(
         }
     }
     for id in &ids {
-        if let Ok(dict) = doc.get_dictionary(*id) {
-            if let Ok(Object::String(bytes, _)) = dict.get(b"V") {
-                let s = decode_pdf_string(bytes);
-                for c in s.chars() {
-                    used_chars.insert(c);
-                }
-            }
+        if let Some(Object::String(bytes, _)) = inherited(doc, *id, b"V") {
+            used_chars.extend(decode_pdf_string(bytes).chars());
         }
+        used_chars.extend(get_options(doc, *id).iter().flat_map(|(_, label)| label.chars()));
     }
 
-    let font_dict_id = ensure_acroform_setup(&mut doc, font_info.as_ref(), &used_chars)?;
+    // The form asks viewers to draw all values anew, so its pictures may be outdated.
+    let is_outdated = doc
+        .catalog()
+        .ok()
+        .and_then(|catalog| deref_obj(doc, catalog.get(b"AcroForm").ok()?)?.as_dict().ok())
+        .and_then(|form| deref_obj(doc, form.get(b"NeedAppearances").ok()?)?.as_bool().ok())
+        .unwrap_or(false);
+    let font_dict_id = ensure_acroform_setup(doc, font_info, &used_chars)?;
 
     for id in &ids {
-        let Some(field) = read_field(&doc, *id) else {
+        let Some(field) = read_field(doc, *id) else {
             continue;
         };
-        let Some(new_value) = values.get(&field.name) else {
-            continue;
-        };
-
-        // Collect child widget ObjectIds if field has /Kids
-        let kid_ids: Vec<ObjectId> = if let Ok(Object::Array(kids)) =
-            doc.get_dictionary(*id).and_then(|d| d.get(b"Kids"))
-        {
-            kids.iter()
-                .filter_map(|k| match k {
-                    Object::Reference(kid_id) => Some(*kid_id),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        if field.field_type == "checkbox" {
-            let is_checked = new_value == "true"
-                || new_value == "1"
-                || new_value == "Yes"
-                || new_value == "On"
-                || (!new_value.is_empty()
-                    && new_value != "Off"
-                    && new_value != "false"
-                    && new_value != "0");
-            let on_name = field
-                .export_value
-                .as_deref()
-                .unwrap_or("Yes")
-                .to_string();
-            let active_state = if is_checked {
-                on_name.into_bytes()
-            } else {
-                b"Off".to_vec()
-            };
-
-            let dict = doc.get_dictionary_mut(*id)?;
-            dict.set("V", Object::Name(active_state.clone()));
-            dict.set("AS", Object::Name(active_state.clone()));
-
-            for kid_id in kid_ids {
-                if let Ok(kid_dict) = doc.get_dictionary_mut(kid_id) {
-                    kid_dict.set("AS", Object::Name(active_state.clone()));
-                }
+        let new_value = values.get(&field.name);
+        match (field.field_type.as_str(), new_value) {
+            ("pushbutton" | "signature", _) => {}
+            ("checkbox" | "radio", Some(value)) => {
+                set_button(doc, *id, value, field.field_type == "checkbox")?;
             }
-        } else if field.field_type == "radio" {
-            let selected_val = new_value.trim();
-            let dict = doc.get_dictionary_mut(*id)?;
-            dict.set("V", Object::Name(selected_val.as_bytes().to_vec()));
-
-            for kid_id in kid_ids {
-                let kid_states = doc
-                    .get_dictionary(kid_id)
-                    .map(|d| get_appearance_states(&doc, d))
-                    .unwrap_or_default();
-                let kid_state = if kid_states.iter().any(|s| s == selected_val) {
-                    selected_val.as_bytes().to_vec()
-                } else {
-                    b"Off".to_vec()
-                };
-                if let Ok(kid_dict) = doc.get_dictionary_mut(kid_id) {
-                    kid_dict.set("AS", Object::Name(kid_state));
-                }
+            ("checkbox" | "radio", None) => {}
+            (_, Some(value)) => {
+                // Lists show one text and store another one.
+                let stored = get_options(doc, *id)
+                    .into_iter()
+                    .find(|(_, label)| label == value)
+                    .map_or_else(|| value.clone(), |(stored, _)| stored);
+                let dict = doc.get_dictionary_mut(*id)?;
+                dict.set("V", encode_pdf_string(&stored));
+                // Selected positions and formatted text of the old value.
+                dict.remove(b"I");
+                dict.remove(b"RV");
+                draw_field(doc, *id, value, font_dict_id, font_info, true)?;
             }
-        } else if field.field_type == "pushbutton" {
-            // Pushbuttons do not hold fillable values
-            continue;
-        } else {
-            // Text, Multiline, Password, Choice, Listbox
-            let is_multiline = field.field_type == "multiline";
-
-            let da_str = {
-                let dict = doc.get_dictionary(*id)?;
-                match dict.get(b"DA") {
-                    Ok(Object::String(bytes, _)) => decode_pdf_string(bytes),
-                    _ => "/Helv 10 Tf 0 g".to_string(),
-                }
-            };
-
-            // 1. Update field value /V
-            let dict = doc.get_dictionary_mut(*id)?;
-            dict.set("V", encode_pdf_string(new_value));
-            if dict.get(b"DA").is_err() {
-                dict.set("DA", Object::string_literal(da_str.as_str()));
+            // Viewers show nothing for a value without a picture, and neither would a redacted page.
+            (_, None) if !field.value.is_empty() => {
+                draw_field(doc, *id, &field.value, font_dict_id, font_info, is_outdated)?;
             }
-
-            // 2. Pre-generate /AP /N Form XObject(s)
-            if kid_ids.is_empty() {
-                if let Some(rect) = get_field_rect(dict) {
-                    let ap_stream_id = create_text_appearance_stream(
-                        &mut doc,
-                        rect,
-                        new_value,
-                        &da_str,
-                        font_dict_id,
-                        font_info.as_ref(),
-                        is_multiline,
-                    );
-                    let mut ap_dict = lopdf::Dictionary::new();
-                    ap_dict.set("N", Object::Reference(ap_stream_id));
-                    let dict = doc.get_dictionary_mut(*id)?;
-                    dict.set("AP", Object::Dictionary(ap_dict));
-                }
-            } else {
-                for kid_id in kid_ids {
-                    let kid_rect = doc.get_dictionary(kid_id).ok().and_then(|d| get_field_rect(d));
-                    if let Some(rect) = kid_rect {
-                        let ap_stream_id = create_text_appearance_stream(
-                            &mut doc,
-                            rect,
-                            new_value,
-                            &da_str,
-                            font_dict_id,
-                            font_info.as_ref(),
-                            is_multiline,
-                        );
-                        let mut ap_dict = lopdf::Dictionary::new();
-                        ap_dict.set("N", Object::Reference(ap_stream_id));
-                        if let Ok(kid_dict) = doc.get_dictionary_mut(kid_id) {
-                            kid_dict.set("AP", Object::Dictionary(ap_dict));
-                        }
-                    }
-                }
-            }
+            _ => {}
         }
     }
+    Ok(())
+}
 
-    // Second pass: for any text/multiline/choice field that has a non-empty /V but lacks /AP,
-    // pre-generate an appearance stream so viewers like Adobe Acrobat render it cleanly.
-    for id in &ids {
-        let Ok(dict) = doc.get_dictionary(*id) else { continue };
-        if dict.get(b"AP").is_ok() { continue };
-        let raw_ft = match dict.get(b"FT").ok() {
-            Some(Object::Name(n)) => String::from_utf8_lossy(n).into_owned(),
-            _ => "Tx".to_string(),
-        };
-        if raw_ft != "Tx" && raw_ft != "Ch" { continue };
-        let value = match dict.get(b"V").ok() {
-            Some(Object::String(bytes, _)) => decode_pdf_string(bytes),
-            _ => continue,
-        };
-        if value.is_empty() { continue };
+/// Checks or clears a checkbox, or selects one button of a radio group.
+fn set_button(doc: &mut Document, id: ObjectId, value: &str, is_checkbox: bool) -> Result<(), PdfError> {
+    let value = value.trim();
+    // pdf.js reads names byte by byte, whatever their encoding is.
+    let is_meant = |state: &[u8]| {
+        state == value.as_bytes() || value.chars().map(u32::from).eq(state.iter().map(|b| u32::from(*b)))
+    };
+    let widgets: Vec<(ObjectId, Vec<Vec<u8>>)> = field_widgets(doc, id)
+        .into_iter()
+        .filter_map(|widget| Some((widget, get_appearance_states(doc, doc.get_dictionary(widget).ok()?))))
+        .collect();
 
-        let ff = dict.get(b"Ff").ok().and_then(|o| o.as_i64().ok()).unwrap_or(0);
-        let is_multiline = (ff & (1 << 12)) != 0;
-        let da_str = match dict.get(b"DA") {
-            Ok(Object::String(bytes, _)) => decode_pdf_string(bytes),
-            _ => "/Helv 10 Tf 0 g".to_string(),
-        };
-
-        if let Some(rect) = get_field_rect(dict) {
-            let ap_stream_id = create_text_appearance_stream(
-                &mut doc,
-                rect,
-                &value,
-                &da_str,
-                font_dict_id,
-                font_info.as_ref(),
-                is_multiline,
-            );
-            let mut ap_dict = lopdf::Dictionary::new();
-            ap_dict.set("N", Object::Reference(ap_stream_id));
-            if let Ok(dict_mut) = doc.get_dictionary_mut(*id) {
-                dict_mut.set("AP", Object::Dictionary(ap_dict));
-            }
-        }
-    }
-
-    let page_count = doc.get_pages().len() as u32;
-    doc.compress();
-
-    let is_in_place = input == output
-        || std::fs::canonicalize(input).ok() == std::fs::canonicalize(output).ok();
-
-    let target_save = if is_in_place {
-        let parent = output.parent().unwrap_or_else(|| Path::new("."));
-        let file_stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
-        parent.join(format!("{}.pdfkit_tmp_{}.pdf", file_stem, std::process::id()))
-    } else {
-        output.to_path_buf()
+    let states = || widgets.iter().flat_map(|(_, states)| states);
+    let is_off = ["", "Off", "false", "0", "/"].contains(&value);
+    let selected = match states().find(|state| is_meant(state)) {
+        Some(state) => Some(state.clone()),
+        None if is_off => None,
+        None if is_checkbox => Some(states().next().cloned().unwrap_or_else(|| b"Yes".to_vec())),
+        None => Some(value.as_bytes().to_vec()),
     };
 
-    doc.save(&target_save)?;
-
-    if is_in_place {
-        let mut replace_ok = false;
-        if std::fs::rename(&target_save, output).is_ok() {
-            replace_ok = true;
-        } else if std::fs::remove_file(output).is_ok() && std::fs::rename(&target_save, output).is_ok() {
-            replace_ok = true;
-        } else if std::fs::copy(&target_save, output).is_ok() {
-            replace_ok = true;
-            let _ = std::fs::remove_file(&target_save);
-        }
-
-        if !replace_ok {
-            let _ = std::fs::remove_file(&target_save);
-            return Err(PdfError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Dosya başka bir programda açık tutuluyor (!). Lütfen dosyayı diğer programda kapatın veya 'Farklı Kaydet' ile kaydedin.",
-            )));
-        }
+    let off = b"Off".to_vec();
+    for (widget, states) in &widgets {
+        let state = selected.as_ref().filter(|state| states.is_empty() || states.contains(state));
+        doc.get_dictionary_mut(*widget)?.set("AS", Object::Name(state.unwrap_or(&off).clone()));
     }
+    doc.get_dictionary_mut(id)?.set("V", Object::Name(selected.unwrap_or(off)));
+    Ok(())
+}
 
-    let result = OpResult {
-        outputs: vec![output.to_string_lossy().into_owned()],
-        total_pages: page_count,
-        total_size_bytes: std::fs::metadata(output)?.len(),
-    };
-    drop(doc);
-    Ok(result)
+/// Draws the text of a field wherever it is shown. Without `replace`, only where nothing is drawn yet.
+fn draw_field(
+    doc: &mut Document,
+    id: ObjectId,
+    text: &str,
+    font_dict_id: ObjectId,
+    font_info: Option<&TrueTypeInfo>,
+    replace: bool,
+) -> Result<(), PdfError> {
+    let is_multiline = field_kind(doc, id) == "Tx" && field_flags(doc, id) & (1 << 12) != 0;
+    let field_da = field_appearance(doc, id).unwrap_or_else(|| {
+        let default = "/Helv 10 Tf 0 g";
+        if let Ok(dict) = doc.get_dictionary_mut(id) {
+            dict.set("DA", Object::string_literal(default));
+        }
+        default.to_string()
+    });
+    for widget in field_widgets(doc, id) {
+        let Ok(dict) = doc.get_dictionary(widget) else { continue };
+        let Some(rect) = get_field_rect(dict) else { continue };
+        // `/AP null` and an empty dictionary mean the same as no picture at all.
+        let has_picture = dict
+            .get(b"AP")
+            .ok()
+            .and_then(|ap| deref_obj(doc, ap)?.as_dict().ok()?.get(b"N").ok())
+            .and_then(|normal| deref_obj(doc, normal))
+            .is_some_and(|normal| !matches!(normal, Object::Null));
+        if !replace && has_picture {
+            continue;
+        }
+        let da = field_appearance(doc, widget).unwrap_or_else(|| field_da.clone());
+        let stream = create_text_appearance_stream(doc, rect, text, &da, font_dict_id, font_info, is_multiline);
+        let appearance = lopdf::dictionary! { "N" => Object::Reference(stream) };
+        doc.get_dictionary_mut(widget)?.set("AP", Object::Dictionary(appearance));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1452,7 +1019,7 @@ fn stamp(
     height: f64,
 ) -> Result<OpResult, PdfError> {
     crate::pdfutil::validate_output_path(output, &["pdf"])?;
-    let mut doc = Document::load(input)?;
+    let mut doc = load_pdf(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);
     }

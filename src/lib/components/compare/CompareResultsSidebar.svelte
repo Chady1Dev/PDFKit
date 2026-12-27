@@ -9,6 +9,7 @@
     DiffChangeItem,
   } from "../../api";
   import type { FilterCategory } from "../../compare/syncEngine";
+  import { t } from "../../i18n";
 
   export let comparisonResult: ComparisonResult | null = null;
   export let filteredSummary: ComparisonSummary;
@@ -30,7 +31,7 @@
   <div class="border-b border-zinc-200 p-3 dark:border-zinc-800">
     <div class="mb-2 flex items-center justify-between">
       <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-700 dark:text-zinc-200">
-        Sonuç Özeti ({filteredSummary.total_changes})
+        {$t("Sonuç Özeti ({count})", { count: filteredSummary.total_changes })}
       </h3>
       {#if comparisonResult}
         <div class="flex items-center gap-1">
@@ -38,7 +39,7 @@
             type="button"
             class="rounded border border-zinc-200 px-1.5 py-0.5 text-[10px] font-semibold hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
             on:click={() => onExportReport("json")}
-            title="JSON Raporu İndir"
+            title={$t("{format} Raporu İndir", { format: "JSON" })}
           >
             JSON
           </button>
@@ -46,7 +47,7 @@
             type="button"
             class="rounded border border-zinc-200 px-1.5 py-0.5 text-[10px] font-semibold hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
             on:click={() => onExportReport("csv")}
-            title="CSV Raporu İndir"
+            title={$t("{format} Raporu İndir", { format: "CSV" })}
           >
             CSV
           </button>
@@ -54,7 +55,7 @@
             type="button"
             class="rounded border border-zinc-200 px-1.5 py-0.5 text-[10px] font-semibold hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
             on:click={() => onExportReport("html")}
-            title="HTML Raporu İndir"
+            title={$t("{format} Raporu İndir", { format: "HTML" })}
           >
             HTML
           </button>
@@ -68,7 +69,7 @@
         <div class="text-sm font-bold text-indigo-600 dark:text-indigo-400">
           {filteredSummary.text_added_count + filteredSummary.text_deleted_count + filteredSummary.text_modified_count + filteredSummary.text_moved_count}
         </div>
-        <div class="text-[10px] text-zinc-500">Metin Farkı</div>
+        <div class="text-[10px] text-zinc-500">{$t("Metin Farkı")}</div>
         <div class="mt-0.5 text-[9px] text-zinc-400">
           +{filteredSummary.text_added_count} / -{filteredSummary.text_deleted_count} / ~{filteredSummary.text_modified_count}
         </div>
@@ -78,9 +79,12 @@
         <div class="text-sm font-bold text-violet-600 dark:text-violet-400">
           {filteredSummary.formatting_changes_count + filteredSummary.visual_changes_count + filteredSummary.image_graphic_changes_count + filteredSummary.background_changes_count}
         </div>
-        <div class="text-[10px] text-zinc-500">Görsel & Biçim</div>
+        <div class="text-[10px] text-zinc-500">{$t("Görsel & Biçim")}</div>
         <div class="mt-0.5 text-[9px] text-zinc-400">
-          Biçim:{filteredSummary.formatting_changes_count} Görsel:{filteredSummary.image_graphic_changes_count + filteredSummary.visual_changes_count}
+          {$t("Biçim:{format} Görsel:{visual}", {
+            format: filteredSummary.formatting_changes_count,
+            visual: filteredSummary.image_graphic_changes_count + filteredSummary.visual_changes_count,
+          })}
         </div>
       </div>
 
@@ -88,21 +92,24 @@
         <div class="text-sm font-bold text-amber-600 dark:text-amber-400">
           {filteredSummary.pages_added_count + filteredSummary.pages_deleted_count + filteredSummary.pages_moved_count + filteredSummary.form_changes_count + filteredSummary.annotation_changes_count + filteredSummary.header_footer_changes_count}
         </div>
-        <div class="text-[10px] text-zinc-500">Belge Yapısı</div>
+        <div class="text-[10px] text-zinc-500">{$t("Belge Yapısı")}</div>
         <div class="mt-0.5 text-[9px] text-zinc-400">
-          Sayfa:{filteredSummary.pages_added_count + filteredSummary.pages_deleted_count + filteredSummary.pages_moved_count} Form/Not:{filteredSummary.form_changes_count + filteredSummary.annotation_changes_count}
+          {$t("Sayfa:{pages} Form/Not:{notes}", {
+            pages: filteredSummary.pages_added_count + filteredSummary.pages_deleted_count + filteredSummary.pages_moved_count,
+            notes: filteredSummary.form_changes_count + filteredSummary.annotation_changes_count,
+          })}
         </div>
       </div>
     </div>
 
     {#if filteredSummary.changed_left_pages.length > 0 || filteredSummary.changed_right_pages.length > 0}
       <div class="mt-2 text-[10px] text-zinc-500 dark:text-zinc-400">
-        <span>Değişiklik olan sayfalar:</span>
+        <span>{$t("Değişiklik olan sayfalar:")}</span>
         {#if filteredSummary.changed_left_pages.length > 0}
-          <span class="ml-1 font-medium">Sol [{filteredSummary.changed_left_pages.join(", ")}]</span>
+          <span class="ml-1 font-medium">{$t("Sol [{pages}]", { pages: filteredSummary.changed_left_pages.join(", ") })}</span>
         {/if}
         {#if filteredSummary.changed_right_pages.length > 0}
-          <span class="ml-1 font-medium">Sağ [{filteredSummary.changed_right_pages.join(", ")}]</span>
+          <span class="ml-1 font-medium">{$t("Sağ [{pages}]", { pages: filteredSummary.changed_right_pages.join(", ") })}</span>
         {/if}
       </div>
     {/if}
@@ -118,7 +125,7 @@
               : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300'}"
           on:click={() => onSelectFilter(fb.id)}
         >
-          {fb.label}
+          {$t(fb.label)}
         </button>
       {/each}
     </div>
@@ -129,7 +136,7 @@
         <Search size={12} class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-400" />
         <input
           type="text"
-          placeholder="Değişikliklerde ara…"
+          placeholder={$t("Değişikliklerde ara…")}
           bind:value={searchQuery}
           on:input={onSearchInput}
           class="w-full rounded-lg border border-zinc-200 bg-zinc-50 py-1 pl-6 pr-2 text-xs dark:border-zinc-700 dark:bg-zinc-800"
@@ -141,7 +148,7 @@
         disabled={filteredChanges.length === 0}
         class="rounded-lg border border-zinc-200 p-1 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-700 dark:hover:bg-zinc-800"
         on:click={() => onStepChange("first")}
-        title="İlk Değişikliğe Git"
+        title={$t("İlk Değişikliğe Git")}
       >
         <ChevronsLeft size={14} />
       </button>
@@ -150,7 +157,7 @@
         disabled={filteredChanges.length === 0}
         class="rounded-lg border border-zinc-200 p-1 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-700 dark:hover:bg-zinc-800"
         on:click={() => onStepChange("prev")}
-        title="Önceki Değişiklik"
+        title={$t("Önceki Değişiklik")}
       >
         <ChevronLeft size={14} />
       </button>
@@ -162,7 +169,7 @@
         disabled={filteredChanges.length === 0}
         class="rounded-lg border border-zinc-200 p-1 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-700 dark:hover:bg-zinc-800"
         on:click={() => onStepChange("next")}
-        title="Sonraki Değişiklik"
+        title={$t("Sonraki Değişiklik")}
       >
         <ChevronRight size={14} />
       </button>
@@ -175,13 +182,13 @@
       {#each comparisonResult.uncertainties as unc}
         <div class="flex items-start gap-1.5 text-amber-800 dark:text-amber-300">
           <AlertTriangle size={12} class="mt-0.5 shrink-0" />
-          <span>{unc}</span>
+          <span>{$t(unc)}</span>
         </div>
       {/each}
       {#each comparisonResult.limitations as lim}
         <div class="flex items-start gap-1.5 text-zinc-600 dark:text-zinc-400">
           <Info size={12} class="mt-0.5 shrink-0" />
-          <span>{lim}</span>
+          <span>{$t(lim)}</span>
         </div>
       {/each}
     </div>
@@ -192,13 +199,13 @@
     {#if !comparisonResult}
       <div class="flex h-full flex-col items-center justify-center gap-2 p-4 text-center text-xs text-zinc-400">
         <Sparkles size={24} class="opacity-40" />
-        <p>İki PDF seçip <strong>Karşılaştır</strong> butonuna bastığınızda tüm metin, biçim, görsel ve yapısal farklar burada listelenir.</p>
+        <p>{$t("İki PDF seçip")} <strong>{$t("Karşılaştır")}</strong> {$t("butonuna bastığınızda tüm metin, biçim, görsel ve yapısal farklar burada listelenir.")}</p>
       </div>
     {:else if filteredChanges.length === 0}
       <div class="flex h-full flex-col items-center justify-center gap-2 p-4 text-center text-xs text-emerald-600 dark:text-emerald-400">
         <CheckCircle2 size={28} />
-        <p class="font-semibold">Bu filtrede fark bulunmadı</p>
-        <p class="text-zinc-400">Seçili kriterlere göre belgeler birbiriyle uyumlu görünüyor.</p>
+        <p class="font-semibold">{$t("Bu filtrede fark bulunmadı")}</p>
+        <p class="text-zinc-400">{$t("Seçili kriterlere göre belgeler birbiriyle uyumlu görünüyor.")}</p>
       </div>
     {:else}
       <ul class="space-y-1.5">
@@ -217,16 +224,16 @@
                   class="inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
                   style="background-color: {getChangeColor(item)}"
                 >
-                  {item.layer === "text" ? "Metin" : item.layer === "visual" ? "Görsel" : "Yapısal"}
+                  {item.layer === "text" ? $t("Metin") : item.layer === "visual" ? $t("Görsel##layer") : $t("Yapısal")}
                 </span>
                 <span class="font-mono text-[10px] text-zinc-400">
-                  {item.left_page ? `Sol S.${item.left_page}` : ""}
+                  {item.left_page ? $t("Sol S.{page}", { page: item.left_page }) : ""}
                   {item.left_page && item.right_page ? " ↔ " : ""}
-                  {item.right_page ? `Sağ S.${item.right_page}` : ""}
+                  {item.right_page ? $t("Sağ S.{page}", { page: item.right_page }) : ""}
                 </span>
               </div>
-              <p class="text-xs font-semibold text-zinc-800 dark:text-zinc-100">{item.title}</p>
-              <p class="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">{item.detail}</p>
+              <p class="text-xs font-semibold text-zinc-800 dark:text-zinc-100">{$t(item.title)}</p>
+              <p class="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">{$t(item.detail)}</p>
               {#if item.before_text || item.after_text}
                 <div class="mt-1.5 space-y-0.5 rounded-lg bg-zinc-100/80 p-1.5 font-mono text-[10px] dark:bg-zinc-800/80">
                   {#if item.before_text}

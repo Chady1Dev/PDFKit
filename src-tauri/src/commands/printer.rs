@@ -1,8 +1,37 @@
+//! Native Windows printing.
+//!
+//! Pages are rasterised at the printer's own resolution and handed to GDI one
+//! band at a time, so memory use does not depend on page or document size.
+//! There are two page sources behind the same layout code:
+//!
+//! * `Document`: Rust renders the PDF with the renderer built into Windows
+//!   (`Windows.Data.Pdf`). The frontend only sends page numbers, options and
+//!   transparent PNG overlays for pages with unsaved annotations.
+//! * `Begin` / `Sheet` / `End`: fallback for files Windows cannot open. The
+//!   frontend renders with pdf.js and streams the job sheet by sheet.
+
 use crate::error::PdfError;
+use crate::ipc::Frame;
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::{mpsc, Mutex, MutexGuard};
+use tauri::Emitter;
+use windows::Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions};
+use windows::Foundation::Rect as DipRect;
+use windows::Graphics::Imaging::BitmapEncoder;
+use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Graphics::Printing::{
+    ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
+    PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
+};
+use windows_sys::Win32::Storage::Xps::{AbortDoc, EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
+use windows_sys::Win32::UI::WindowsAndMessaging::IDOK;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PrinterInfo {
@@ -16,7 +45,7 @@ pub struct PrinterListResult {
     pub default_printer: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct MarginsMm {
     pub left: f64,
     pub right: f64,
@@ -24,146 +53,191 @@ pub struct MarginsMm {
     pub bottom: f64,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct DirectPrintPayload {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation {
+    /// Follows the first page of each sheet.
+    Auto,
+    Portrait,
+    Landscape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizingMode {
+    /// Fill the area inside the margins.
+    Fit,
+    /// 100 %, even if that crops the page.
+    Actual,
+    /// 100 %, but reduce pages that do not fit.
+    Shrink,
+    /// `custom_scale` percent of the real size.
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageOrder {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrintOptions {
     pub printer_name: String,
     pub doc_title: String,
-    pub page_pngs: Vec<Vec<u8>>,
     pub copies: u32,
     pub collate: bool,
-    pub orientation: String, // "portrait", "landscape", "auto"
+    pub orientation: Orientation,
     pub margins: MarginsMm,
     pub grayscale: bool,
+    pub sizing: SizingMode,
+    pub custom_scale: f64,
+    /// 1, 2, 4 or 6. Sizing only applies to 1; N-up always fits its cells.
+    pub pages_per_sheet: u32,
+    pub page_order: PageOrder,
+    pub page_borders: bool,
+    /// Spools into this file instead of the printer port. Not reachable over IPC.
+    #[serde(skip)]
+    pub output_file: Option<PathBuf>,
+}
+
+/// Annotations of one page as a transparent PNG covering the whole page.
+#[derive(Debug, Deserialize)]
+pub struct PageOverlay {
+    pub page: u32,
+    /// Travels as a blob, like all binary data of a print request.
+    #[serde(skip)]
+    pub png: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DocumentJob {
+    pub options: PrintOptions,
+    /// Used when `source_bytes` is absent.
+    pub source_path: String,
+    /// In-memory PDF (decrypted or edited but not saved). Never written to disk.
+    #[serde(skip)]
+    pub source_bytes: Option<Vec<u8>>,
+    /// 1-based page numbers in print order.
+    pub pages: Vec<u32>,
+    pub overlays: Vec<PageOverlay>,
+    /// Print only the overlays, on otherwise blank pages.
+    pub marks_only: bool,
+}
+
+/// A page already rasterised by the frontend.
+#[derive(Debug, Deserialize)]
+pub struct RasterPage {
+    #[serde(skip)]
+    pub png: Vec<u8>,
+    pub width_pt: f64,
+    pub height_pt: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintRequest {
+    Document(DocumentJob),
+    Begin {
+        options: PrintOptions,
+        pages: Vec<u32>,
+    },
+    Sheet {
+        session: u32,
+        pages: Vec<RasterPage>,
+    },
+    End {
+        session: u32,
+    },
+    Abort {
+        session: u32,
+    },
+}
+
+impl PrintRequest {
+    /// Blobs: the PNG of every overlay or raster page in order, then for a
+    /// document optionally its bytes, which replace the file at `source_path`.
+    pub fn from_frame(frame: &Frame) -> Result<Self, PdfError> {
+        let mut request: Self = frame.meta()?;
+        match &mut request {
+            Self::Document(job) => {
+                let (pictures, document) = frame.blobs_and_optional(job.overlays.len())?;
+                for (overlay, png) in job.overlays.iter_mut().zip(pictures) {
+                    overlay.png = png.to_vec();
+                }
+                job.source_bytes = document.map(<[u8]>::to_vec);
+            }
+            Self::Sheet { pages, .. } => {
+                for (index, page) in pages.iter_mut().enumerate() {
+                    page.png = frame.blob(index)?.to_vec();
+                }
+            }
+            Self::Begin { .. } | Self::End { .. } | Self::Abort { .. } => {}
+        }
+        Ok(request)
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct PrintResponse {
+    /// Set when Windows could not open or render the PDF. The caller should use
+    /// a `Begin` session instead.
+    pub fallback_reason: Option<String>,
+    /// True if the renderer failed halfway: the job was cancelled, but its first
+    /// sheets may already be on paper, so ask before printing again.
+    pub job_cancelled: bool,
+    pub session: Option<u32>,
+    /// Pages of every sheet to send, in order, with copies already expanded.
+    pub sheets: Vec<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PrintProgress {
+    done: usize,
+    total: usize,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
-#[repr(C)]
-struct DOCINFOW {
-    cb_size: i32,
-    lpsz_doc_name: *const u16,
-    lpsz_output: *const u16,
-    lpsz_datatype: *const u16,
-    fw_type: u32,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[repr(C)]
-struct BITMAPINFOHEADER {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_x_pels_per_meter: i32,
-    bi_y_pels_per_meter: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
+/// Printer driver settings: a DEVMODEW followed by private driver data.
+#[derive(Clone)]
+struct DevMode(Vec<u64>); // u64 keeps the structure aligned
+
+impl DevMode {
+    fn with_size(bytes: usize) -> Self {
+        Self(vec![
+            0;
+            bytes.max(std::mem::size_of::<DEVMODEW>()).div_ceil(8)
+        ])
+    }
+
+    fn as_ptr(&self) -> *const DEVMODEW {
+        self.0.as_ptr().cast()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut DEVMODEW {
+        self.0.as_mut_ptr().cast()
+    }
 }
 
-#[repr(C)]
-struct RGBQUAD {
-    rgb_blue: u8,
-    rgb_green: u8,
-    rgb_red: u8,
-    rgb_reserved: u8,
-}
+/// Last settings confirmed in the driver dialog, with the printer they belong to.
+static PREFERENCES: Mutex<Option<(String, DevMode)>> = Mutex::new(None);
 
-#[repr(C)]
-struct BITMAPINFO {
-    bmi_header: BITMAPINFOHEADER,
-    bmi_colors: [RGBQUAD; 1],
-}
-
-const HORZRES: i32 = 8;
-const VERTRES: i32 = 10;
-const LOGPIXELSX: i32 = 88;
-const LOGPIXELSY: i32 = 90;
-const BI_RGB: u32 = 0;
-const DIB_RGB_COLORS: u32 = 0;
-const SRCCOPY: u32 = 0x00CC0020;
-const DM_IN_PROMPT: u32 = 4;
-const DM_OUT_BUFFER: u32 = 2;
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateDCW(
-        pwsz_driver: *const u16,
-        pwsz_device: *const u16,
-        psz_port: *const u16,
-        pdm: *const std::ffi::c_void,
-    ) -> *mut std::ffi::c_void;
-
-    fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
-    fn StartDocW(hdc: *mut std::ffi::c_void, lpdi: *const DOCINFOW) -> i32;
-    fn EndDoc(hdc: *mut std::ffi::c_void) -> i32;
-    fn StartPage(hdc: *mut std::ffi::c_void) -> i32;
-    fn EndPage(hdc: *mut std::ffi::c_void) -> i32;
-    fn GetDeviceCaps(hdc: *mut std::ffi::c_void, n_index: i32) -> i32;
-
-    fn StretchDIBits(
-        hdc: *mut std::ffi::c_void,
-        x_dest: i32,
-        y_dest: i32,
-        dest_width: i32,
-        dest_height: i32,
-        x_src: i32,
-        y_src: i32,
-        src_width: i32,
-        src_height: i32,
-        lp_bits: *const std::ffi::c_void,
-        lpbmi: *const BITMAPINFO,
-        i_usage: u32,
-        rop: u32,
-    ) -> i32;
-}
-
-#[repr(C)]
-struct PRINTER_INFO_4W {
-    p_printer_name: *const u16,
-    p_server_name: *const u16,
-    attributes: u32,
-}
-
-const PRINTER_ENUM_LOCAL: u32 = 0x00000002;
-const PRINTER_ENUM_CONNECTIONS: u32 = 0x00000004;
-
-#[link(name = "winspool")]
-extern "system" {
-    fn OpenPrinterW(
-        p_printer_name: *const u16,
-        ph_printer: *mut *mut std::ffi::c_void,
-        p_default: *const std::ffi::c_void,
-    ) -> i32;
-
-    fn ClosePrinter(h_printer: *mut std::ffi::c_void) -> i32;
-
-    fn DocumentPropertiesW(
-        h_wnd: *mut std::ffi::c_void,
-        h_printer: *mut std::ffi::c_void,
-        p_device_name: *const u16,
-        p_dev_mode_output: *mut std::ffi::c_void,
-        p_dev_mode_input: *mut std::ffi::c_void,
-        f_mode: u32,
-    ) -> i32;
-
-    fn EnumPrintersW(
-        flags: u32,
-        name: *const u16,
-        level: u32,
-        p_printer_enum: *mut u8,
-        cb_buf: u32,
-        pcb_needed: *mut u32,
-        pc_returned: *mut u32,
-    ) -> i32;
-
-    fn GetDefaultPrinterW(
-        psz_buffer: *mut u16,
-        pcch_buffer: *mut u32,
-    ) -> i32;
+fn saved_preferences(printer: &str) -> Option<DevMode> {
+    lock(&PREFERENCES)
+        .as_ref()
+        .filter(|(name, _)| name == printer)
+        .map(|(_, devmode)| devmode.clone())
 }
 
 /// Lists all installed Windows printers and identifies the system default printer.
@@ -209,12 +283,12 @@ pub async fn get_system_printers() -> Result<PrinterListResult, PdfError> {
                         returned as usize,
                     );
                     for item in slice {
-                        if !item.p_printer_name.is_null() {
+                        if !item.pPrinterName.is_null() {
                             let mut len = 0;
-                            while *item.p_printer_name.add(len) != 0 {
+                            while *item.pPrinterName.add(len) != 0 {
                                 len += 1;
                             }
-                            let name_slice = std::slice::from_raw_parts(item.p_printer_name, len);
+                            let name_slice = std::slice::from_raw_parts(item.pPrinterName, len);
                             let name = String::from_utf16_lossy(name_slice);
                             let is_default = !default_printer.is_empty() && name == default_printer;
                             printers.push(PrinterInfo { name, is_default });
@@ -249,191 +323,1159 @@ pub async fn get_system_printers() -> Result<PrinterListResult, PdfError> {
 }
 
 /// Opens native Windows printer properties dialog (DocumentProperties) for the selected printer.
+///
+/// The choices are kept in memory and applied to the jobs of this session only;
+/// the printer's stored defaults are never modified.
 #[tauri::command]
 pub async fn open_printer_properties(printer_name: String) -> Result<bool, PdfError> {
     tauri::async_runtime::spawn_blocking(move || {
         let wide_name = to_wide(&printer_name);
-        let mut hprinter: *mut std::ffi::c_void = null_mut();
+        let mut hprinter = PRINTER_HANDLE::default();
 
         unsafe {
-            if OpenPrinterW(wide_name.as_ptr(), &mut hprinter, null()) == 0 || hprinter.is_null() {
-                return Err(PdfError::Custom(format!("Yazıcı açılamadı: {}", printer_name)));
+            if OpenPrinterW(wide_name.as_ptr(), &mut hprinter, null()) == 0
+                || hprinter.Value.is_null()
+            {
+                return Err(PdfError::Custom(format!(
+                    "Yazıcı açılamadı: {}",
+                    printer_name
+                )));
             }
 
-            let size = DocumentPropertiesW(null_mut(), hprinter, wide_name.as_ptr(), null_mut(), null_mut(), 0);
+            let size = DocumentPropertiesW(
+                null_mut(),
+                hprinter,
+                wide_name.as_ptr(),
+                null_mut(),
+                null(),
+                0,
+            );
             if size <= 0 {
                 ClosePrinter(hprinter);
                 return Ok(false);
             }
 
-            let mut devmode_buf = vec![0u8; size as usize];
-            let devmode_ptr = devmode_buf.as_mut_ptr() as *mut std::ffi::c_void;
+            // Reopen the dialog with what the user picked earlier in this session.
+            let previous = saved_preferences(&printer_name);
+            let mut chosen = DevMode::with_size(size as usize);
 
             // Prompt user with native manufacturer driver properties dialog
             let ret = DocumentPropertiesW(
                 null_mut(),
                 hprinter,
                 wide_name.as_ptr(),
-                devmode_ptr,
-                null_mut(),
-                DM_IN_PROMPT | DM_OUT_BUFFER,
+                chosen.as_mut_ptr(),
+                previous.as_ref().map_or(null(), DevMode::as_ptr),
+                DM_IN_PROMPT | DM_OUT_BUFFER | if previous.is_some() { DM_IN_BUFFER } else { 0 },
             );
 
             ClosePrinter(hprinter);
-            Ok(ret == 1) // IDOK = 1
+            let accepted = ret == IDOK;
+            if accepted {
+                *lock(&PREFERENCES) = Some((printer_name, chosen));
+            }
+            Ok(accepted)
         }
     })
     .await
     .map_err(|e| PdfError::TaskJoin(e.to_string()))?
 }
 
-/// Prints pages directly to the target Windows printer using Win32 GDI.
-/// Renders without any intermediate browser dialogs directly to the Windows print spooler.
-#[tauri::command]
-pub async fn direct_print_pages(payload: DirectPrintPayload) -> Result<(), PdfError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if payload.page_pngs.is_empty() {
-            return Err(PdfError::EmptyOutput);
+// --- Layout ---
+
+/// White space kept around each page of an N-up sheet.
+const NUP_GUTTER_MM: f64 = 3.0;
+const BORDER_MM: f64 = 0.2;
+const BORDER_RGB: [u8; 3] = [203, 213, 225];
+
+/// Sheet metrics in device pixels. The device origin is the top-left corner of
+/// the printable area, which sits at `offset` on the physical sheet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeviceGeometry {
+    pub dpi: (f64, f64),
+    pub paper: (i32, i32),
+    pub offset: (i32, i32),
+    pub printable: (i32, i32),
+}
+
+impl DeviceGeometry {
+    fn of(hdc: HDC) -> Self {
+        let caps = |index: u32| unsafe { GetDeviceCaps(hdc, index as i32) };
+        let printable = (caps(HORZRES).max(1), caps(VERTRES).max(1));
+        Self {
+            dpi: (
+                f64::from(caps(LOGPIXELSX).max(1)),
+                f64::from(caps(LOGPIXELSY).max(1)),
+            ),
+            // Some virtual devices report no physical size.
+            paper: (
+                caps(PHYSICALWIDTH).max(printable.0),
+                caps(PHYSICALHEIGHT).max(printable.1),
+            ),
+            offset: (caps(PHYSICALOFFSETX).max(0), caps(PHYSICALOFFSETY).max(0)),
+            printable,
         }
+    }
+}
 
-        let wide_driver = to_wide("WINSPOOL");
-        let wide_printer = to_wide(&payload.printer_name);
+/// Device-pixel rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
 
-        unsafe {
-            let hdc = CreateDCW(
-                wide_driver.as_ptr(),
-                wide_printer.as_ptr(),
-                null(),
-                null(),
-            );
+/// Splits the pages into sheets and repeats them for the requested copies.
+pub fn plan_sheets(pages: &[u32], options: &PrintOptions) -> Vec<Vec<u32>> {
+    let copies = options.copies.clamp(1, 100) as usize;
+    let sheets: Vec<Vec<u32>> = pages
+        .chunks(options.pages_per_sheet.max(1) as usize)
+        .map(<[u32]>::to_vec)
+        .collect();
+    if options.collate {
+        std::iter::repeat_n(sheets, copies).flatten().collect()
+    } else {
+        sheets
+            .into_iter()
+            .flat_map(|sheet| std::iter::repeat_n(sheet, copies))
+            .collect()
+    }
+}
 
-            if hdc.is_null() {
-                return Err(PdfError::Custom(format!(
-                    "Yazıcı aygıt içeriği (DC) oluşturulamadı: {}",
-                    payload.printer_name
-                )));
-            }
+fn is_landscape(orientation: Orientation, first_page_pt: (f64, f64)) -> bool {
+    match orientation {
+        Orientation::Auto => first_page_pt.0 > first_page_pt.1,
+        Orientation::Portrait => false,
+        Orientation::Landscape => true,
+    }
+}
 
-            let title_wide = to_wide(&payload.doc_title);
-            let doc_info = DOCINFOW {
-                cb_size: std::mem::size_of::<DOCINFOW>() as i32,
-                lpsz_doc_name: title_wide.as_ptr(),
-                lpsz_output: null(),
-                lpsz_datatype: null(),
-                fw_type: 0,
+/// Places the pages of one sheet (sizes in points) on the device.
+pub fn place_pages(
+    geometry: &DeviceGeometry,
+    options: &PrintOptions,
+    pages_pt: &[(f64, f64)],
+) -> Vec<PixelRect> {
+    let (dpi_x, dpi_y) = geometry.dpi;
+    let mm_x = |mm: f64| mm / 25.4 * dpi_x;
+    let mm_y = |mm: f64| mm / 25.4 * dpi_y;
+
+    // Margins are measured from the paper edge; the unprintable rim is a lower bound.
+    let span = |paper: i32, offset: i32, printable: i32, lead: f64, trail: f64| {
+        let limit = f64::from(paper) * 0.4;
+        let start = (lead.clamp(0.0, limit) - f64::from(offset)).max(0.0);
+        let end = (f64::from(paper) - trail.clamp(0.0, limit) - f64::from(offset))
+            .min(f64::from(printable));
+        (start, (end - start).max(1.0))
+    };
+    let margins = &options.margins;
+    let (left, width) = span(
+        geometry.paper.0,
+        geometry.offset.0,
+        geometry.printable.0,
+        mm_x(margins.left),
+        mm_x(margins.right),
+    );
+    let (top, height) = span(
+        geometry.paper.1,
+        geometry.offset.1,
+        geometry.printable.1,
+        mm_y(margins.top),
+        mm_y(margins.bottom),
+    );
+
+    // Centres a page in a box. `scale` gets the factor that would just fit and picks the real one.
+    let place = |(x, y, w, h): (f64, f64, f64, f64),
+                 (pt_w, pt_h): (f64, f64),
+                 scale: &dyn Fn(f64) -> f64| {
+        let full_w = pt_w.max(1.0) / 72.0 * dpi_x;
+        let full_h = pt_h.max(1.0) / 72.0 * dpi_y;
+        let factor = scale((w / full_w).min(h / full_h)).max(0.001);
+        let (page_w, page_h) = (full_w * factor, full_h * factor);
+        PixelRect {
+            x: (x + (w - page_w) / 2.0).round() as i32,
+            y: (y + (h - page_h) / 2.0).round() as i32,
+            width: (page_w.round() as i32).max(1),
+            height: (page_h.round() as i32).max(1),
+        }
+    };
+
+    if options.pages_per_sheet <= 1 {
+        let scale = |fit: f64| match options.sizing {
+            SizingMode::Fit => fit,
+            SizingMode::Actual => 1.0,
+            SizingMode::Shrink => fit.min(1.0),
+            SizingMode::Custom => options.custom_scale.clamp(1.0, 1000.0) / 100.0,
+        };
+        return pages_pt
+            .iter()
+            .map(|&page| place((left, top, width, height), page, &scale))
+            .collect();
+    }
+
+    let landscape = geometry.paper.0 > geometry.paper.1;
+    let (columns, rows) = match options.pages_per_sheet {
+        2 if landscape => (2, 1),
+        2 => (1, 2),
+        3 | 4 => (2, 2),
+        _ => (2, 3),
+    };
+    let (cell_w, cell_h) = (width / f64::from(columns), height / f64::from(rows));
+    let (gap_x, gap_y) = (mm_x(NUP_GUTTER_MM), mm_y(NUP_GUTTER_MM));
+    pages_pt
+        .iter()
+        .zip(0..columns * rows)
+        .map(|(&page, i)| {
+            let (column, row) = match options.page_order {
+                PageOrder::Horizontal => (i % columns, i / columns),
+                PageOrder::Vertical => (i / rows, i % rows),
             };
+            let cell = (
+                left + f64::from(column) * cell_w + gap_x,
+                top + f64::from(row) * cell_h + gap_y,
+                (cell_w - 2.0 * gap_x).max(1.0),
+                (cell_h - 2.0 * gap_y).max(1.0),
+            );
+            place(cell, page, &|fit| fit)
+        })
+        .collect()
+}
 
-            if StartDocW(hdc, &doc_info) <= 0 {
-                DeleteDC(hdc);
-                return Err(PdfError::Custom("Yazdırma işi (StartDoc) başlatılamadı.".into()));
+// --- Page content ---
+
+/// Printers above this resolution get an integer fraction of it: 1200 DPI
+/// devices are fed 600 DPI pixels, 720 DPI devices their native grid.
+const TARGET_DPI: f64 = 600.0;
+/// Upper bound for one uncompressed band.
+const BAND_BYTES: usize = 48 * 1024 * 1024;
+/// Stays below the Direct3D surface limit of the Windows renderer.
+const MAX_TILE_SIDE: i32 = 8192;
+
+/// A PDF opened with the renderer built into Windows.
+pub struct NativePdf(PdfDocument);
+
+impl NativePdf {
+    pub fn open(bytes: &[u8]) -> windows::core::Result<Self> {
+        let stream = InMemoryRandomAccessStream::new()?;
+        let writer = DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0)?)?;
+        for chunk in bytes.chunks(4 * 1024 * 1024) {
+            writer.WriteBytes(chunk)?;
+            writer.StoreAsync()?.get()?;
+        }
+        writer.DetachStream()?;
+        PdfDocument::LoadFromStreamAsync(&stream)?.get().map(Self)
+    }
+
+    pub fn page_count(&self) -> windows::core::Result<u32> {
+        self.0.PageCount()
+    }
+
+    /// Visible page size in points, with /Rotate and the crop box applied.
+    pub fn page_size_pt(&self, page: u32) -> windows::core::Result<(f64, f64)> {
+        let size = self.0.GetPage(page.saturating_sub(1))?.Size()?;
+        // WinRT reports device independent pixels (1/96 inch).
+        Ok((f64::from(size.Width) * 0.75, f64::from(size.Height) * 0.75))
+    }
+}
+
+/// Renders `source` (in DIPs) of a page to `width` x `height` pixels on white.
+fn render_region(
+    page: &PdfPage,
+    source: DipRect,
+    width: i32,
+    height: i32,
+) -> Result<Band, SheetError> {
+    let options = PdfPageRenderOptions::new()?;
+    options.SetSourceRect(source)?;
+    options.SetDestinationWidth(width as u32)?;
+    options.SetDestinationHeight(height as u32)?;
+    options.SetIsIgnoringHighContrast(true)?;
+    // Uncompressed, so no time is lost in a PNG round trip.
+    options.SetBitmapEncoderId(BitmapEncoder::BmpEncoderId()?)?;
+
+    let stream = InMemoryRandomAccessStream::new()?;
+    page.RenderWithOptionsToStreamAsync(&stream, &options)?
+        .get()?;
+    let size = u32::try_from(stream.Size()?).unwrap_or(0);
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+    reader.LoadAsync(size)?.get()?;
+    let mut data = vec![0; size as usize];
+    reader.ReadBytes(&mut data)?;
+    Band::from_bmp(data)
+        .filter(|band| (band.width, band.height) == (width as usize, height as usize))
+        .ok_or_else(|| SheetError::Renderer("beklenmeyen görüntü biçimi".into()))
+}
+
+/// Why a sheet could not be drawn. Only renderer failures justify a pdf.js retry.
+#[derive(Debug)]
+pub enum SheetError {
+    Renderer(String),
+    Other(PdfError),
+}
+
+impl From<windows::core::Error> for SheetError {
+    fn from(error: windows::core::Error) -> Self {
+        Self::Renderer(error.to_string())
+    }
+}
+
+impl From<PdfError> for SheetError {
+    fn from(error: PdfError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<SheetError> for PdfError {
+    fn from(error: SheetError) -> Self {
+        match error {
+            SheetError::Renderer(reason) => {
+                PdfError::Custom(format!("Windows PDF işleyicisi hatası: {reason}"))
             }
+            SheetError::Other(error) => error,
+        }
+    }
+}
 
-            let dpi_x = GetDeviceCaps(hdc, LOGPIXELSX) as f64;
-            let dpi_y = GetDeviceCaps(hdc, LOGPIXELSY) as f64;
-            let page_w = GetDeviceCaps(hdc, HORZRES) as f64;
-            let page_h = GetDeviceCaps(hdc, VERTRES) as f64;
+/// Uncompressed BGR(X) pixels as they sit in a BMP file.
+struct Band {
+    data: Vec<u8>,
+    offset: usize,
+    stride: usize,
+    /// Bytes per pixel, 3 or 4.
+    step: usize,
+    bottom_up: bool,
+    width: usize,
+    height: usize,
+}
 
-            // Margin dots
-            let ml = (payload.margins.left / 25.4 * dpi_x).clamp(0.0, page_w * 0.4);
-            let mr = (payload.margins.right / 25.4 * dpi_x).clamp(0.0, page_w * 0.4);
-            let mt = (payload.margins.top / 25.4 * dpi_y).clamp(0.0, page_h * 0.4);
-            let mb = (payload.margins.bottom / 25.4 * dpi_y).clamp(0.0, page_h * 0.4);
+impl Band {
+    fn white(width: usize, height: usize) -> Self {
+        Self {
+            data: vec![255; width * height * 4],
+            offset: 0,
+            stride: width * 4,
+            step: 4,
+            bottom_up: false,
+            width,
+            height,
+        }
+    }
 
-            let printable_w = (page_w - ml - mr).max(100.0);
-            let printable_h = (page_h - mt - mb).max(100.0);
+    fn from_bmp(data: Vec<u8>) -> Option<Self> {
+        let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+        if !data.starts_with(b"BM") {
+            return None;
+        }
+        let offset = u32_at(10)? as usize;
+        let width = u32_at(18)? as usize;
+        let signed_height = u32_at(22)? as i32;
+        let step = match u16::from_le_bytes(data.get(28..30)?.try_into().ok()?) {
+            24 => 3,
+            32 => 4,
+            _ => return None,
+        };
+        let height = signed_height.unsigned_abs() as usize;
+        let stride = (width * step).next_multiple_of(4);
+        (data.len() >= offset + stride * height).then_some(Self {
+            data,
+            offset,
+            stride,
+            step,
+            bottom_up: signed_height > 0,
+            width,
+            height,
+        })
+    }
 
-            let copies = payload.copies.clamp(1, 100);
+    fn row_range(&self, y: usize) -> std::ops::Range<usize> {
+        let line = if self.bottom_up {
+            self.height - 1 - y
+        } else {
+            y
+        };
+        let start = self.offset + line * self.stride;
+        start..start + self.width * self.step
+    }
 
-            for _copy in 0..copies {
-                for png_bytes in &payload.page_pngs {
-                    let dyn_img = image::load_from_memory(png_bytes)
-                        .map_err(|e| PdfError::Custom(format!("Baskı sayfası ayrıştırılamadı: {}", e)))?;
+    fn row(&self, y: usize) -> &[u8] {
+        &self.data[self.row_range(y)]
+    }
 
-                    let mut img_rgba = if payload.grayscale {
-                        let gray = dyn_img.grayscale();
-                        gray.to_rgba8()
-                    } else {
-                        dyn_img.to_rgba8()
-                    };
+    fn row_mut(&mut self, y: usize) -> &mut [u8] {
+        let range = self.row_range(y);
+        &mut self.data[range]
+    }
 
-                    let (img_w, img_h) = img_rgba.dimensions();
-                    if img_w == 0 || img_h == 0 || img_w > 16384 || img_h > 16384 {
-                        EndDoc(hdc);
-                        DeleteDC(hdc);
-                        return Err(PdfError::Custom(
-                            "Baskı sayfası boyutu izin verilen sınırı (16384px) aşıyor.".into(),
-                        ));
-                    }
+    fn to_grayscale(&mut self) {
+        let step = self.step;
+        for y in 0..self.height {
+            for px in self.row_mut(y).chunks_exact_mut(step) {
+                let luma =
+                    (u32::from(px[0]) * 29 + u32::from(px[1]) * 150 + u32::from(px[2]) * 77) >> 8;
+                px[..3].fill(luma as u8);
+            }
+        }
+    }
+}
 
-                    // Convert RGBA to 32-bit BGRA for StretchDIBits
-                    let mut bgra = Vec::with_capacity((img_w as usize) * (img_h as usize) * 4);
-                    for pixel in img_rgba.chunks_exact_mut(4) {
-                        let r = pixel[0];
-                        let g = pixel[1];
-                        let b = pixel[2];
-                        let a = pixel[3];
-                        bgra.push(b);
-                        bgra.push(g);
-                        bgra.push(r);
-                        bgra.push(a);
-                    }
+/// A page-sized picture with premultiplied alpha.
+pub struct Layer {
+    image: RgbaImage,
+}
 
-                    // Calculate aspect-fit within printable area
-                    let scale_x = printable_w / img_w as f64;
-                    let scale_y = printable_h / img_h as f64;
-                    let scale = scale_x.min(scale_y);
-
-                    let dest_w = (img_w as f64 * scale) as i32;
-                    let dest_h = (img_h as f64 * scale) as i32;
-                    let dest_x = (ml + (printable_w - dest_w as f64) / 2.0) as i32;
-                    let dest_y = (mt + (printable_h - dest_h as f64) / 2.0) as i32;
-
-                    let bmi = BITMAPINFO {
-                        bmi_header: BITMAPINFOHEADER {
-                            bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            bi_width: img_w as i32,
-                            bi_height: -(img_h as i32), // Top-down
-                            bi_planes: 1,
-                            bi_bit_count: 32,
-                            bi_compression: BI_RGB,
-                            bi_size_image: (img_w * img_h * 4) as u32,
-                            bi_x_pels_per_meter: (dpi_x / 0.0254) as i32,
-                            bi_y_pels_per_meter: (dpi_y / 0.0254) as i32,
-                            bi_clr_used: 0,
-                            bi_clr_important: 0,
-                        },
-                        bmi_colors: [RGBQUAD {
-                            rgb_blue: 0,
-                            rgb_green: 0,
-                            rgb_red: 0,
-                            rgb_reserved: 0,
-                        }],
-                    };
-
-                    StartPage(hdc);
-                    StretchDIBits(
-                        hdc,
-                        dest_x,
-                        dest_y,
-                        dest_w,
-                        dest_h,
-                        0,
-                        0,
-                        img_w as i32,
-                        img_h as i32,
-                        bgra.as_ptr() as *const _,
-                        &bmi,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
-                    EndPage(hdc);
+impl Layer {
+    pub fn from_png(png: &[u8]) -> Result<Self, PdfError> {
+        let mut image = image::load_from_memory(png)
+            .map_err(|e| PdfError::Custom(format!("Baskı sayfası ayrıştırılamadı: {e}")))?
+            .into_rgba8();
+        for px in image.pixels_mut() {
+            let alpha = u32::from(px[3]);
+            if alpha < 255 {
+                for channel in &mut px.0[..3] {
+                    *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
                 }
             }
-
-            EndDoc(hdc);
-            DeleteDC(hdc);
-            Ok(())
         }
+        Ok(Self { image })
+    }
+
+    /// Reduces pictures much finer than the `width` x `height` pixels they are
+    /// drawn at; the bilinear sampling in `blend` would otherwise skip detail.
+    fn fit_to(&mut self, width: i32, height: i32) {
+        let (width, height) = (width.max(1) as u32, height.max(1) as u32);
+        if self.image.width() * 2 > width * 3 && self.image.height() * 2 > height * 3 {
+            self.image = image::imageops::resize(
+                &self.image,
+                width,
+                height,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+    }
+
+    /// Blends the part of the picture covered by `band` over it. `origin` and
+    /// `scale` map band pixels to page fractions.
+    fn blend(&self, band: &mut Band, origin: (f64, f64), scale: (f64, f64)) {
+        let (w, h) = (self.image.width() as usize, self.image.height() as usize);
+        let pixels = self.image.as_raw();
+        // Neighbouring texels and the weight of the second one for every band column / row.
+        let axis = |i: usize, origin: f64, scale: f64, size: usize| {
+            let at = ((origin + (i as f64 + 0.5) * scale) * size as f64 - 0.5)
+                .clamp(0.0, (size - 1) as f64);
+            let first = at as usize;
+            (
+                first,
+                (first + 1).min(size - 1),
+                ((at - first as f64) * 256.0) as u32,
+            )
+        };
+        let columns: Vec<_> = (0..band.width)
+            .map(|x| axis(x, origin.0, scale.0, w))
+            .collect();
+        let step = band.step;
+        for y in 0..band.height {
+            let (y0, y1, fy) = axis(y, origin.1, scale.1, h);
+            let (upper, lower) = (
+                &pixels[y0 * w * 4..][..w * 4],
+                &pixels[y1 * w * 4..][..w * 4],
+            );
+            // Overlays are mostly empty; skip rows without any ink.
+            if upper.iter().chain(lower).all(|&v| v == 0) {
+                continue;
+            }
+            for (px, &(x0, x1, fx)) in band.row_mut(y).chunks_exact_mut(step).zip(&columns) {
+                let sample = |c: usize| {
+                    let mix = |row: &[u8]| {
+                        u32::from(row[x0 * 4 + c]) * (256 - fx) + u32::from(row[x1 * 4 + c]) * fx
+                    };
+                    (mix(upper) * (256 - fy) + mix(lower) * fy + (1 << 15)) >> 16
+                };
+                let alpha = sample(3);
+                if alpha == 0 {
+                    continue;
+                }
+                for (dst, src) in [(0, 2), (1, 1), (2, 0)] {
+                    let below = (u32::from(px[dst]) * (255 - alpha) + 127) / 255;
+                    px[dst] = (sample(src) + below).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+pub enum PageContent {
+    Blank,
+    /// 1-based page number of the document passed to `draw_sheet`.
+    Native(u32),
+    Raster(Layer),
+}
+
+pub struct SheetPage {
+    pub size_pt: (f64, f64),
+    pub content: PageContent,
+    pub overlay: Option<Layer>,
+}
+
+// --- Drawing ---
+
+/// Draws one sheet to a device context. Works on any DC, so tests can use a
+/// memory bitmap instead of a printer.
+///
+/// # Safety
+/// `hdc` must be a valid device context owned by the calling thread.
+pub unsafe fn draw_sheet(
+    hdc: HDC,
+    geometry: &DeviceGeometry,
+    options: &PrintOptions,
+    pdf: Option<&NativePdf>,
+    pages: &mut [SheetPage],
+) -> Result<(), SheetError> {
+    let sizes: Vec<_> = pages.iter().map(|page| page.size_pt).collect();
+    // Enlarged pixels must be exact copies, not merged ones.
+    SetStretchBltMode(hdc, COLORONCOLOR);
+    for (page, dest) in pages.iter_mut().zip(place_pages(geometry, options, &sizes)) {
+        draw_page(hdc, geometry, options, pdf, page, dest)?;
+        if options.pages_per_sheet > 1 && options.page_borders {
+            draw_border(hdc, geometry, dest);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn draw_page(
+    hdc: HDC,
+    geometry: &DeviceGeometry,
+    options: &PrintOptions,
+    pdf: Option<&NativePdf>,
+    page: &mut SheetPage,
+    dest: PixelRect,
+) -> Result<(), SheetError> {
+    // Device pixels per rendered pixel.
+    let zoom = |dpi: f64| ((dpi / TARGET_DPI).round() as i32).max(1);
+    let (zoom_x, zoom_y) = (zoom(geometry.dpi.0), zoom(geometry.dpi.1));
+
+    // Only the part inside the printable area is rendered.
+    let (left, top) = (dest.x.max(0), dest.y.max(0));
+    let right = (dest.x + dest.width).min(geometry.printable.0);
+    let bottom = (dest.y + dest.height).min(geometry.printable.1);
+    if left >= right || top >= bottom {
+        return Ok(());
+    }
+
+    let native = match (&page.content, pdf) {
+        (PageContent::Native(number), Some(pdf)) => {
+            let native = pdf.0.GetPage(number.saturating_sub(1))?;
+            let size = native.Size()?;
+            Some((native, f64::from(size.Width), f64::from(size.Height)))
+        }
+        (PageContent::Native(_), None) => return Err(PdfError::EmptyOutput.into()),
+        _ => None,
+    };
+    let mut layers = Vec::new();
+    if let PageContent::Raster(layer) = &mut page.content {
+        layers.push(layer);
+    }
+    layers.extend(page.overlay.as_mut());
+    for layer in &mut layers {
+        layer.fit_to(dest.width / zoom_x, dest.height / zoom_y);
+    }
+
+    let (page_w, page_h) = (f64::from(dest.width), f64::from(dest.height));
+    let tile_w = MAX_TILE_SIDE;
+    let mut x = left;
+    while x < right {
+        let columns = (right - x).div_euclid(zoom_x).max(1).min(tile_w);
+        let band_rows = (BAND_BYTES / (columns as usize * 4)).min(MAX_TILE_SIDE as usize) as i32;
+        let mut y = top;
+        while y < bottom {
+            let rows = (bottom - y).div_euclid(zoom_y).max(1).min(band_rows);
+            // This tile as fractions of the page.
+            let origin = (
+                f64::from(x - dest.x) / page_w,
+                f64::from(y - dest.y) / page_h,
+            );
+            let scale = (f64::from(zoom_x) / page_w, f64::from(zoom_y) / page_h);
+
+            let mut band = match &native {
+                Some((native, dip_w, dip_h)) => {
+                    let source = DipRect {
+                        X: (origin.0 * dip_w) as f32,
+                        Y: (origin.1 * dip_h) as f32,
+                        Width: (f64::from(columns) * scale.0 * dip_w) as f32,
+                        Height: (f64::from(rows) * scale.1 * dip_h) as f32,
+                    };
+                    render_region(native, source, columns, rows)?
+                }
+                None => Band::white(columns as usize, rows as usize),
+            };
+            for layer in &layers {
+                layer.blend(&mut band, origin, scale);
+            }
+            if options.grayscale {
+                band.to_grayscale();
+            }
+            emit_band(hdc, &band, (x, y), (zoom_x, zoom_y))?;
+            y += rows * zoom_y;
+        }
+        x += columns * zoom_x;
+    }
+    if let Some((native, ..)) = native {
+        // Frees the decoded page content; the document would keep it otherwise.
+        native.Close()?;
+    }
+    Ok(())
+}
+
+/// Sends a band to the device, leaving out white areas and storing colourless
+/// parts with one byte per pixel. This keeps spool files of text pages small.
+unsafe fn emit_band(
+    hdc: HDC,
+    band: &Band,
+    origin: (i32, i32),
+    zoom: (i32, i32),
+) -> Result<(), PdfError> {
+    const STRIP_ROWS: usize = 128;
+    let step = band.step;
+    let mut bits = Vec::new();
+    let mut top = 0;
+    while top < band.height {
+        let bottom = (top + STRIP_ROWS).min(band.height);
+        let is_white = |px: &[u8]| px[0] == 255 && px[1] == 255 && px[2] == 255;
+
+        let (mut first_col, mut last_col) = (band.width, 0);
+        let (mut first_row, mut last_row) = (bottom, top);
+        for y in top..bottom {
+            let row = band.row(y);
+            if let Some(first) = row.chunks_exact(step).position(|px| !is_white(px)) {
+                let last = row
+                    .chunks_exact(step)
+                    .rposition(|px| !is_white(px))
+                    .unwrap_or(first);
+                first_col = first_col.min(first);
+                last_col = last_col.max(last);
+                first_row = first_row.min(y);
+                last_row = y;
+            }
+        }
+        top = bottom;
+        if first_col == band.width {
+            continue;
+        }
+
+        let (width, height) = (last_col - first_col + 1, last_row - first_row + 1);
+        let used = |y: usize| &band.row(y)[first_col * step..(last_col + 1) * step];
+        let gray = (first_row..=last_row).all(|y| {
+            used(y)
+                .chunks_exact(step)
+                .all(|px| px[0] == px[1] && px[1] == px[2])
+        });
+
+        let bytes_per_pixel = if gray { 1 } else { 3 };
+        let stride = (width * bytes_per_pixel).next_multiple_of(4);
+        bits.clear();
+        bits.resize(stride * height, 0u8);
+        for (line, y) in bits.chunks_exact_mut(stride).zip(first_row..) {
+            for (out, px) in line
+                .chunks_exact_mut(bytes_per_pixel)
+                .zip(used(y).chunks_exact(step))
+            {
+                out.copy_from_slice(&px[..bytes_per_pixel]);
+            }
+        }
+
+        let copied = StretchDIBits(
+            hdc,
+            origin.0 + first_col as i32 * zoom.0,
+            origin.1 + first_row as i32 * zoom.1,
+            width as i32 * zoom.0,
+            height as i32 * zoom.1,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            bits.as_ptr().cast(),
+            (&DibHeader::new(width, height, gray) as *const DibHeader).cast(),
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        if copied == 0 || copied == GDI_ERROR {
+            return Err(PdfError::Custom(
+                "Yazıcı sürücüsü sayfa görüntüsünü kabul etmedi.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// BITMAPINFO with room for a full 8-bit palette.
+#[repr(C)]
+struct DibHeader {
+    header: BITMAPINFOHEADER,
+    palette: [RGBQUAD; 256],
+}
+
+impl DibHeader {
+    fn new(width: usize, height: usize, gray: bool) -> Self {
+        Self {
+            header: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // Top-down
+                biPlanes: 1,
+                biBitCount: if gray { 8 } else { 24 },
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            palette: std::array::from_fn(|i| {
+                let level = i as u8;
+                RGBQUAD {
+                    rgbBlue: level,
+                    rgbGreen: level,
+                    rgbRed: level,
+                    rgbReserved: 0,
+                }
+            }),
+        }
+    }
+}
+
+unsafe fn draw_border(hdc: HDC, geometry: &DeviceGeometry, page: PixelRect) {
+    let line_x = ((BORDER_MM / 25.4 * geometry.dpi.0).round() as i32).max(1);
+    let line_y = ((BORDER_MM / 25.4 * geometry.dpi.1).round() as i32).max(1);
+    let (right, bottom) = (page.x + page.width, page.y + page.height);
+    let [r, g, b] = BORDER_RGB.map(u32::from);
+    let brush = CreateSolidBrush(r | g << 8 | b << 16);
+    for side in [
+        RECT {
+            left: page.x,
+            top: page.y,
+            right,
+            bottom: page.y + line_y,
+        },
+        RECT {
+            left: page.x,
+            top: bottom - line_y,
+            right,
+            bottom,
+        },
+        RECT {
+            left: page.x,
+            top: page.y,
+            right: page.x + line_x,
+            bottom,
+        },
+        RECT {
+            left: right - line_x,
+            top: page.y,
+            right,
+            bottom,
+        },
+    ] {
+        FillRect(hdc, &side, brush);
+    }
+    DeleteObject(brush);
+}
+
+// --- Print job ---
+
+/// An open spooler job. Dropping it without `finish` cancels the job.
+/// GDI ties the context to the creating thread, so a job never changes threads.
+struct PrinterJob {
+    hdc: HDC,
+    printer: String,
+    landscape: bool,
+    started: bool,
+}
+
+impl PrinterJob {
+    fn start(options: &PrintOptions, landscape: bool) -> Result<Self, PdfError> {
+        let printer = to_wide(&options.printer_name);
+        let driver = to_wide("WINSPOOL");
+        let devmode = job_devmode(&options.printer_name, landscape);
+        let hdc = unsafe {
+            CreateDCW(
+                driver.as_ptr(),
+                printer.as_ptr(),
+                null(),
+                devmode.as_ref().map_or(null(), DevMode::as_ptr),
+            )
+        };
+        if hdc.is_null() {
+            return Err(PdfError::Custom(format!(
+                "Yazıcı aygıt içeriği (DC) oluşturulamadı: {}",
+                options.printer_name
+            )));
+        }
+        let mut job = Self {
+            hdc,
+            printer: options.printer_name.clone(),
+            landscape,
+            started: false,
+        };
+
+        let title = to_wide(&options.doc_title);
+        let output = options
+            .output_file
+            .as_ref()
+            .map(|path| to_wide(&path.to_string_lossy()));
+        let info = DOCINFOW {
+            cbSize: std::mem::size_of::<DOCINFOW>() as i32,
+            lpszDocName: title.as_ptr(),
+            lpszOutput: output.as_ref().map_or(null(), |path| path.as_ptr()),
+            lpszDatatype: null(),
+            fwType: 0,
+        };
+        if unsafe { StartDocW(hdc, &info) } <= 0 {
+            return Err(PdfError::Custom(
+                "Yazdırma işi (StartDoc) başlatılamadı.".into(),
+            ));
+        }
+        job.started = true;
+        Ok(job)
+    }
+
+    fn print_sheet(
+        &mut self,
+        options: &PrintOptions,
+        pdf: Option<&NativePdf>,
+        pages: &mut [SheetPage],
+    ) -> Result<(), SheetError> {
+        let Some(first) = pages.first() else {
+            return Ok(());
+        };
+        let landscape = is_landscape(options.orientation, first.size_pt);
+        unsafe {
+            if landscape != self.landscape {
+                if let Some(devmode) = job_devmode(&self.printer, landscape) {
+                    ResetDCW(self.hdc, devmode.as_ptr());
+                }
+                self.landscape = landscape;
+            }
+            if StartPage(self.hdc) <= 0 {
+                return Err(PdfError::Custom("Yazıcı yeni sayfayı başlatamadı.".into()).into());
+            }
+            draw_sheet(self.hdc, &DeviceGeometry::of(self.hdc), options, pdf, pages)?;
+            if EndPage(self.hdc) <= 0 {
+                return Err(
+                    PdfError::Custom("Sayfa yazdırma kuyruğuna iletilemedi.".into()).into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), PdfError> {
+        self.started = false;
+        if unsafe { EndDoc(self.hdc) } <= 0 {
+            return Err(PdfError::Custom("Yazdırma işi tamamlanamadı.".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PrinterJob {
+    fn drop(&mut self) {
+        unsafe {
+            if self.started {
+                AbortDoc(self.hdc);
+            }
+            DeleteDC(self.hdc);
+        }
+    }
+}
+
+/// Driver settings for one job: the user's choices from the properties dialog
+/// (or the printer defaults) with our orientation. `None` lets GDI use defaults.
+fn job_devmode(printer: &str, landscape: bool) -> Option<DevMode> {
+    let name = to_wide(printer);
+    let mut handle = PRINTER_HANDLE::default();
+    unsafe {
+        if OpenPrinterW(name.as_ptr(), &mut handle, null()) == 0 {
+            return None;
+        }
+        let call = |output: *mut DEVMODEW, input: *const DEVMODEW, mode: u32| {
+            DocumentPropertiesW(null_mut(), handle, name.as_ptr(), output, input, mode)
+        };
+        let size = call(null_mut(), null(), 0);
+        let devmode = (size > 0)
+            .then(|| DevMode::with_size(size as usize))
+            .and_then(|mut result| {
+                let mut wanted = match saved_preferences(printer) {
+                    Some(saved) => saved,
+                    None => {
+                        let mut defaults = result.clone();
+                        if call(defaults.as_mut_ptr(), null(), DM_OUT_BUFFER) != IDOK {
+                            return None;
+                        }
+                        defaults
+                    }
+                };
+                let fields = &mut *wanted.as_mut_ptr();
+                fields.dmFields |= DM_ORIENTATION | DM_COPIES;
+                fields.Anonymous1.Anonymous1.dmOrientation = if landscape {
+                    DMORIENT_LANDSCAPE
+                } else {
+                    DMORIENT_PORTRAIT
+                } as i16;
+                // Copies are laid out by `plan_sheets`; the driver must not multiply them.
+                fields.Anonymous1.Anonymous1.dmCopies = 1;
+                (call(
+                    result.as_mut_ptr(),
+                    wanted.as_ptr(),
+                    DM_IN_BUFFER | DM_OUT_BUFFER,
+                ) == IDOK)
+                    .then_some(result)
+            });
+        ClosePrinter(handle);
+        devmode
+    }
+}
+
+/// Returns the bytes to print for a file on disk. Files saved by PDFKit carry
+/// their annotations as baked overlays plus editor data; the frontend sends
+/// those annotations itself, so the baked copy has to go.
+pub fn load_source(path: &str) -> Result<Vec<u8>, PdfError> {
+    let bytes = std::fs::read(path)?;
+    let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+    // The marker is only invisible when the catalog sits in an object stream.
+    if contains(b"PDFKit_OverlayStreams") || contains(b"/ObjStm") {
+        let editor = super::annotate::read_editor_document(std::path::Path::new(path));
+        if let Ok(Some(clean)) = editor.map(|result| result.clean_pdf_bytes) {
+            return Ok(clean);
+        }
+    }
+    Ok(bytes)
+}
+
+/// Prints a PDF with the Windows renderer. Printer problems are errors; files
+/// the renderer cannot handle are reported through `fallback_reason`.
+pub fn print_document(
+    mut job: DocumentJob,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<PrintResponse, PdfError> {
+    if job.pages.is_empty() {
+        return Err(PdfError::EmptyOutput);
+    }
+    let bytes = match job.source_bytes.take() {
+        Some(bytes) => bytes,
+        None => load_source(&job.source_path)?,
+    };
+
+    let fallback = |reason: String, job_cancelled: bool| PrintResponse {
+        fallback_reason: Some(reason),
+        job_cancelled,
+        ..Default::default()
+    };
+
+    // Unsupported files should be noticed before the job starts.
+    let probe = || -> Result<(NativePdf, u32), SheetError> {
+        let pdf = NativePdf::open(&bytes)?;
+        let count = pdf.page_count()?;
+        let first = pdf.0.GetPage(job.pages[0].saturating_sub(1))?;
+        let size = first.Size()?;
+        render_region(
+            &first,
+            DipRect {
+                X: 0.0,
+                Y: 0.0,
+                Width: size.Width,
+                Height: size.Height,
+            },
+            32,
+            32,
+        )?;
+        Ok((pdf, count))
+    };
+    let (pdf, page_count) = match probe() {
+        Ok(opened) => opened,
+        Err(error) => return Ok(fallback(PdfError::from(error).to_string(), false)),
+    };
+    drop(bytes);
+    if let Some(&page) = job
+        .pages
+        .iter()
+        .find(|&&page| page == 0 || page > page_count)
+    {
+        return Ok(fallback(
+            PdfError::PageOutOfBounds { page, page_count }.to_string(),
+            false,
+        ));
+    }
+
+    let options = &job.options;
+    let sheets = plan_sheets(&job.pages, options);
+    let size_of = |page: u32| pdf.page_size_pt(page).map_err(SheetError::from);
+    let first_size = size_of(job.pages[0])?;
+    let mut printer = PrinterJob::start(options, is_landscape(options.orientation, first_size))?;
+    for (index, sheet) in sheets.iter().enumerate() {
+        let mut pages = Vec::with_capacity(sheet.len());
+        for &number in sheet {
+            let overlay = job.overlays.iter().find(|overlay| overlay.page == number);
+            pages.push(SheetPage {
+                size_pt: size_of(number)?,
+                content: if job.marks_only {
+                    PageContent::Blank
+                } else {
+                    PageContent::Native(number)
+                },
+                overlay: overlay
+                    .map(|overlay| Layer::from_png(&overlay.png))
+                    .transpose()?,
+            });
+        }
+        match printer.print_sheet(options, Some(&pdf), &mut pages) {
+            Ok(()) => {}
+            // Returning drops `printer`, which cancels the job.
+            Err(SheetError::Renderer(reason)) => {
+                return Ok(fallback(
+                    format!("Sayfa {} işlenemedi: {reason}", sheet[0]),
+                    true,
+                ));
+            }
+            Err(SheetError::Other(error)) => return Err(error),
+        }
+        on_progress(index + 1, sheets.len());
+    }
+    printer.finish()?;
+    Ok(PrintResponse::default())
+}
+
+// --- Fallback session ---
+
+type Reply = mpsc::Sender<Result<(), PdfError>>;
+
+enum SessionMessage {
+    Sheet(Vec<RasterPage>, Reply),
+    End(Reply),
+}
+
+struct Session {
+    id: u32,
+    messages: mpsc::Sender<SessionMessage>,
+}
+
+/// The running pdf.js job. Replacing or clearing it drops the channel, which
+/// makes its thread cancel the unfinished job.
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+static NEXT_SESSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Starts a job fed by `send_sheet`. The printer is only opened with the first
+/// sheet, whose page size decides the orientation.
+pub fn begin_session(options: PrintOptions) -> u32 {
+    let (messages, inbox) = mpsc::channel();
+    let id = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::thread::spawn(move || {
+        let mut job: Option<PrinterJob> = None;
+        while let Ok(message) = inbox.recv() {
+            match message {
+                SessionMessage::Sheet(pages, reply) => {
+                    let result = print_raster_sheet(&mut job, &options, pages);
+                    let failed = result.is_err();
+                    let _ = reply.send(result);
+                    if failed {
+                        return;
+                    }
+                }
+                SessionMessage::End(reply) => {
+                    let _ = reply.send(
+                        job.take()
+                            .map_or(Err(PdfError::EmptyOutput), PrinterJob::finish),
+                    );
+                    return;
+                }
+            }
+        }
+    });
+    *lock(&SESSION) = Some(Session { id, messages });
+    id
+}
+
+fn print_raster_sheet(
+    job: &mut Option<PrinterJob>,
+    options: &PrintOptions,
+    pages: Vec<RasterPage>,
+) -> Result<(), PdfError> {
+    let mut sheet = Vec::with_capacity(pages.len());
+    for page in pages {
+        sheet.push(SheetPage {
+            size_pt: (page.width_pt, page.height_pt),
+            content: PageContent::Raster(Layer::from_png(&page.png)?),
+            overlay: None,
+        });
+    }
+    let first = sheet.first().ok_or(PdfError::EmptyOutput)?;
+    let job = match job {
+        Some(job) => job,
+        None => job.insert(PrinterJob::start(
+            options,
+            is_landscape(options.orientation, first.size_pt),
+        )?),
+    };
+    Ok(job.print_sheet(options, None, &mut sheet)?)
+}
+
+fn ask_session(id: u32, message: impl FnOnce(Reply) -> SessionMessage) -> Result<(), PdfError> {
+    let gone = || PdfError::Custom("Yazdırma oturumu artık açık değil.".into());
+    let (reply, answer) = mpsc::channel();
+    {
+        let session = lock(&SESSION);
+        let session = session
+            .as_ref()
+            .filter(|session| session.id == id)
+            .ok_or_else(gone)?;
+        session.messages.send(message(reply)).map_err(|_| gone())?;
+    }
+    answer.recv().map_err(|_| gone())?
+}
+
+/// Prints the next sheet and waits until it is spooled.
+pub fn send_sheet(id: u32, pages: Vec<RasterPage>) -> Result<(), PdfError> {
+    ask_session(id, |reply| SessionMessage::Sheet(pages, reply))
+}
+
+pub fn end_session(id: u32) -> Result<(), PdfError> {
+    let result = ask_session(id, SessionMessage::End);
+    abort_session(id);
+    result
+}
+
+/// Cancels the job unless it has already ended.
+pub fn abort_session(id: u32) {
+    let mut session = lock(&SESSION);
+    if session.as_ref().is_some_and(|session| session.id == id) {
+        *session = None;
+    }
+}
+
+/// Prints straight to the Windows spooler without any browser dialog.
+/// Emits `print-progress` after every sheet of a `Document` job.
+#[tauri::command]
+pub async fn direct_print_pages(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<PrintResponse, PdfError> {
+    let frame = Frame::from_request(&request)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut response = PrintResponse::default();
+        let payload = PrintRequest::from_frame(&frame)?;
+        drop(frame);
+        match payload {
+            PrintRequest::Document(job) => {
+                response = print_document(job, |done, total| {
+                    let _ = app.emit("print-progress", PrintProgress { done, total });
+                })?;
+            }
+            PrintRequest::Begin { options, pages } => {
+                response.sheets = plan_sheets(&pages, &options);
+                response.session = Some(begin_session(options));
+            }
+            PrintRequest::Sheet { session, pages } => send_sheet(session, pages)?,
+            PrintRequest::End { session } => end_session(session)?,
+            PrintRequest::Abort { session } => abort_session(session),
+        }
+        Ok(response)
     })
     .await
     .map_err(|e| PdfError::TaskJoin(e.to_string()))?

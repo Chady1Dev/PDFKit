@@ -1,5 +1,6 @@
 import { writable, get } from "svelte/store";
 import { baseName, decryptPdfToBytes } from "./api";
+import { errorText, msg, tr } from "./i18n";
 
 export interface PasswordPromptState {
   path: string;
@@ -63,13 +64,15 @@ export async function submitPasswordPrompt(password: string): Promise<void> {
     activeResolve = null;
     passwordPrompt.set(null);
     resolve?.({ bytes, password });
-  } catch {
+  } catch (e) {
+    const reason = errorText(e);
+    const isWrong = reason === tr("Parola yanlış.");
     passwordPrompt.update((s) =>
       s
         ? {
             ...s,
             busy: false,
-            error: "Girilen parola hatalı. Lütfen tekrar deneyin.",
+            error: isWrong ? msg("Girilen parola hatalı. Lütfen tekrar deneyin.") : reason,
           }
         : null
     );

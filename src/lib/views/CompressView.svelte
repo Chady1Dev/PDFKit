@@ -15,6 +15,7 @@
   } from "../api";
   import { pushToast, pendingFiles } from "../stores";
   import { logActivity } from "../activityStore";
+  import { errorText, msg, t, tr } from "../i18n";
   import {
     FileArchive,
     CheckCircle2,
@@ -42,10 +43,9 @@
     pendingFiles.set(null);
   }
 
-  $: savedPct =
-    result && result.before_bytes > 0
-      ? Math.max(0, 100 - (result.after_bytes / result.before_bytes) * 100)
-      : 0;
+  const reduction = ({ before_bytes, after_bytes }: CompressResult) =>
+    before_bytes > 0 ? Math.max(0, 100 - (after_bytes / before_bytes) * 100) : 0;
+  $: savedPct = result ? reduction(result) : 0;
 
   async function setInput(path: string) {
     input = path;
@@ -71,7 +71,7 @@
 
   async function run() {
     if (!input) return;
-    const defaultName = baseName(input).replace(/\.pdf$/i, "") + "_sikistirilmis.pdf";
+    const defaultName = tr("{stem}_sikistirilmis.pdf", { stem: baseName(input).replace(/\.pdf$/i, "") });
     const output = await save({
       filters: [{ name: "PDF", extensions: ["pdf"] }],
       defaultPath: defaultName,
@@ -83,22 +83,26 @@
       result = await compressPdf(input, output, level);
       if (result.already_optimized) {
         pushToast(
-          "Bu belge zaten maksimum düzeyde optimize edilmiş. Orijinal dosya boyutu korundu.",
+          tr("Bu belge zaten maksimum düzeyde optimize edilmiş. Orijinal dosya boyutu korundu."),
           "info"
         );
       } else {
-        logActivity([baseName(input)], "PDF Sıkıştırıldı", output);
+        logActivity([baseName(input)], msg("PDF Sıkıştırıldı"), output);
         pushToast(
-          `Sıkıştırma tamam: %${savedPct.toFixed(0)} küçülme (${fmtSize(result.before_bytes)} ➔ ${fmtSize(result.after_bytes)})`,
+          tr("Sıkıştırma tamam: %{percent} küçülme ({before} ➔ {after})", {
+            percent: reduction(result).toFixed(0),
+            before: fmtSize(result.before_bytes),
+            after: fmtSize(result.after_bytes),
+          }),
           "success",
           {
-            label: "Klasöre Git",
+            label: tr("Klasöre Git"),
             path: output,
           }
         );
       }
     } catch (e) {
-      pushToast(`Hata: ${e}`, "error");
+      pushToast(tr("Hata: {error}", { error: errorText(e) }), "error");
     } finally {
       busy = false;
     }
@@ -107,20 +111,20 @@
 </script>
 
 <ToolHeader
-  title="PDF Sıkıştır"
-  description="Gereksiz meta verileri ve akışları temizleyerek dosya boyutunu kayıpsız küçültür"
+  title={$t("PDF Sıkıştır")}
+  description={$t("Gereksiz verileri temizler, seçilen seviyeye göre görselleri küçültür")}
 >
   {#if input && !result}
-    <ActionButton variant="ghost" label="Dosyayı Değiştir" disabled={busy} onClick={clearFile}>
+    <ActionButton variant="ghost" label={$t("Dosyayı Değiştir")} disabled={busy} onClick={clearFile}>
       <RefreshCw size={15} />
     </ActionButton>
   {/if}
   {#if result}
-    <ActionButton variant="ghost" label="Yeni Dosya" onClick={clearFile}>
+    <ActionButton variant="ghost" label={$t("Yeni Dosya")} onClick={clearFile}>
       <RefreshCw size={15} />
     </ActionButton>
   {/if}
-  <ActionButton label="Sıkıştır" {busy} disabled={!input || busy || !!result} onClick={run}>
+  <ActionButton label={$t("Sıkıştır")} {busy} disabled={!input || busy || !!result} onClick={run}>
     <FileArchive size={16} />
   </ActionButton>
 </ToolHeader>
@@ -129,7 +133,7 @@
   <!-- Sürükle-Bırak Alanı (Yalnızca henüz dosya seçilmediğinde görünür) -->
   <FileDropzone
     extensions={["pdf"]}
-    label="Sıkıştırılacak PDF belgesini sürükleyin veya seçin"
+    label={$t("Sıkıştırılacak PDF belgesini sürükleyin veya seçin")}
     onFiles={(p) => setInput(p[0])}
   />
 {:else}
@@ -150,17 +154,16 @@
             </span>
             {#if fileInfo}
               <span class="rounded bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                {fileInfo.page_count} sayfa
+                {$t("{n} sayfa", { n: fileInfo.page_count })}
               </span>
             {/if}
           </div>
           <p class="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
             {#if fileInfo}
-              Mevcut Boyut: <strong class="text-zinc-700 dark:text-zinc-200">{fmtSize(fileInfo.file_size_bytes)}</strong>
+              {$t("Mevcut Boyut:")} <strong class="text-zinc-700 dark:text-zinc-200">{fmtSize(fileInfo.file_size_bytes)}</strong>
             {:else}
-              PDF belgesi hazırlandı
+              {$t("PDF belgesi hazırlandı")}
             {/if}
-            &bull; Kayıpsız yerel sıkıştırma
           </p>
         </div>
       </div>
@@ -172,10 +175,10 @@
             class="flex items-center gap-1.5 rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 transition-colors"
             disabled={busy}
             on:click={clearFile}
-            title="Başka bir dosya seç"
+            title={$t("Başka bir dosya seç")}
           >
             <X size={14} />
-            Kaldır
+            {$t("Kaldır")}
           </button>
         {/if}
       </div>
@@ -187,8 +190,8 @@
     <div class="mt-4 rounded-2xl border border-zinc-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900 transition-all">
       <div class="mb-3 flex items-center justify-between">
         <div>
-          <h4 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">Sıkıştırma Seviyesi</h4>
-          <p class="text-xs text-zinc-500 dark:text-zinc-400">İhtiyacınıza en uygun kalite ve dosya boyutu dengesini belirleyin</p>
+          <h4 class="text-sm font-bold text-zinc-900 dark:text-zinc-100">{$t("Sıkıştırma Seviyesi")}</h4>
+          <p class="text-xs text-zinc-500 dark:text-zinc-400">{$t("İhtiyacınıza en uygun kalite ve dosya boyutu dengesini belirleyin")}</p>
         </div>
       </div>
 
@@ -200,13 +203,13 @@
           on:click={() => (level = "lossless")}
         >
           <div class="flex items-center justify-between w-full mb-1.5">
-            <span class="text-xs font-bold text-zinc-900 dark:text-zinc-100">Kayıpsız</span>
+            <span class="text-xs font-bold text-zinc-900 dark:text-zinc-100">{$t("Kayıpsız")}</span>
             {#if level === 'lossless'}
               <span class="h-2 w-2 rounded-full bg-indigo-600 dark:bg-indigo-400"></span>
             {/if}
           </div>
           <span class="text-[11px] text-zinc-500 dark:text-zinc-400 leading-snug">
-            Meta veri temizleme ve akış optimizasyonu. Görsellerde sıfır kalite kaybı.
+            {$t("Meta veri temizleme ve akış optimizasyonu. Görsellerde sıfır kalite kaybı.")}
           </span>
         </button>
 
@@ -218,15 +221,15 @@
         >
           <div class="flex items-center justify-between w-full mb-1.5">
             <span class="text-xs font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
-              Dengeli
-              <span class="rounded bg-indigo-100 px-1.5 py-0.2 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-300">Önerilen</span>
+              {$t("Dengeli")}
+              <span class="rounded bg-indigo-100 px-1.5 py-0.2 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-300">{$t("Önerilen")}</span>
             </span>
             {#if level === 'balanced'}
               <span class="h-2 w-2 rounded-full bg-indigo-600 dark:bg-indigo-400"></span>
             {/if}
           </div>
           <span class="text-[11px] text-zinc-500 dark:text-zinc-400 leading-snug">
-            Ekran ve e-posta için ideal. Görseller yüksek kalitede yeniden örneklendirilir.
+            {$t("Ekran ve e-posta için ideal. Görseller yüksek kalitede yeniden örneklendirilir.")}
           </span>
         </button>
 
@@ -237,13 +240,13 @@
           on:click={() => (level = "maximum")}
         >
           <div class="flex items-center justify-between w-full mb-1.5">
-            <span class="text-xs font-bold text-zinc-900 dark:text-zinc-100">Yüksek</span>
+            <span class="text-xs font-bold text-zinc-900 dark:text-zinc-100">{$t("Yüksek")}</span>
             {#if level === 'maximum'}
               <span class="h-2 w-2 rounded-full bg-indigo-600 dark:bg-indigo-400"></span>
             {/if}
           </div>
           <span class="text-[11px] text-zinc-500 dark:text-zinc-400 leading-snug">
-            Maksimum boyut tasarrufu. Büyük belgeler, arşiv ve web yüklemeleri için en iyisi.
+            {$t("Maksimum boyut tasarrufu. Büyük belgeler, arşiv ve web yüklemeleri için en iyisi.")}
           </span>
         </button>
       </div>
@@ -263,13 +266,13 @@
             </div>
             <div>
               <h3 class="text-base font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-                Belge Zaten Optimize Edilmiş
+                {$t("Belge Zaten Optimize Edilmiş")}
                 <span class="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-                  Güvenlik Koruması
+                  {$t("Güvenlik Koruması")}
                 </span>
               </h3>
               <p class="text-xs text-zinc-500 dark:text-zinc-400">
-                Bu belge zaten maksimum düzeyde optimize edilmiş. Orijinal dosya boyutu korundu.
+                {$t("Bu belge zaten maksimum düzeyde optimize edilmiş. Orijinal dosya boyutu korundu.")}
               </p>
             </div>
           </div>
@@ -281,7 +284,7 @@
               on:click={clearFile}
             >
               <RefreshCw size={14} />
-              Yeni Dosya
+              {$t("Yeni Dosya")}
             </button>
           </div>
         </div>
@@ -289,21 +292,21 @@
         <!-- Bilgi ve Koruma Kartları -->
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 mb-2">
           <div class="rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-800/50">
-            <p class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Mevcut Dosya Boyutu</p>
+            <p class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{$t("Mevcut Dosya Boyutu")}</p>
             <p class="mt-1 text-xl font-black text-zinc-800 dark:text-zinc-100">
               {fmtSize(result.before_bytes)}
             </p>
             <p class="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
-              Tüm veri akışları ve nesneler zaten azami derecede sıkıştırılmış durumda.
+              {$t("Tüm veri akışları ve nesneler zaten azami derecede sıkıştırılmış durumda.")}
             </p>
           </div>
 
           <div class="rounded-xl border border-amber-200/80 bg-amber-50/60 p-4 dark:border-amber-900/60 dark:bg-amber-950/20">
             <p class="text-[11px] font-medium text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
-              <ShieldCheck size={14} /> Boyut Artışı Engellendi
+              <ShieldCheck size={14} /> {$t("Boyut Artışı Engellendi")}
             </p>
             <p class="mt-1 text-xs text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
-              PDF nesne tabloları sebebiyle dosyanın büyümesini engellemek için işlem güvenle sonlandırıldı. Diske daha büyük bir kopya kaydedilmedi.
+              {$t("PDF nesne tabloları sebebiyle dosyanın büyümesini engellemek için işlem güvenle sonlandırıldı. Diske daha büyük bir kopya kaydedilmedi.")}
             </p>
           </div>
         </div>
@@ -318,11 +321,11 @@
             </div>
             <div>
               <h3 class="text-base font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-                Sıkıştırma Tamamlandı!
+                {$t("Sıkıştırma Tamamlandı!")}
                 <Sparkles size={16} class="text-emerald-500" />
               </h3>
               <p class="text-xs text-zinc-500 dark:text-zinc-400">
-                Dosya yapısı ve görsel netliği korunarak optimize edildi.
+                {$t("Dosya yapısı ve görsel netliği korunarak optimize edildi.")}
               </p>
             </div>
           </div>
@@ -331,10 +334,10 @@
             <button
               type="button"
               class="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white shadow-md shadow-indigo-600/25 hover:bg-indigo-500 transition-all active:scale-95"
-              on:click={() => revealInExplorer(result.output)}
+              on:click={() => result && revealInExplorer(result.output)}
             >
               <FolderOpen size={15} />
-              Klasörde Göster
+              {$t("Klasörde Göster")}
             </button>
             <button
               type="button"
@@ -342,7 +345,7 @@
               on:click={clearFile}
             >
               <RefreshCw size={14} />
-              Yeni Dosya
+              {$t("Yeni Dosya")}
             </button>
           </div>
         </div>
@@ -350,14 +353,14 @@
         <!-- Karşılaştırma Kutuları (Önce - Sonra) -->
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-3 mb-5">
           <div class="rounded-xl border border-zinc-200 bg-zinc-50 p-3.5 dark:border-zinc-800 dark:bg-zinc-800/50">
-            <p class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Önceki Boyut</p>
+            <p class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{$t("Önceki Boyut")}</p>
             <p class="mt-1 text-lg font-black text-zinc-800 dark:text-zinc-100">
               {fmtSize(result.before_bytes)}
             </p>
           </div>
 
           <div class="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 dark:border-emerald-900/50 dark:bg-emerald-950/30">
-            <p class="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">Yeni Boyut</p>
+            <p class="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">{$t("Yeni Boyut")}</p>
             <p class="mt-1 text-lg font-black text-emerald-600 dark:text-emerald-400">
               {fmtSize(result.after_bytes)}
             </p>
@@ -365,22 +368,22 @@
 
           <div class="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 dark:border-indigo-900/50 dark:bg-indigo-950/30">
             <p class="text-[11px] font-medium text-indigo-700 dark:text-indigo-300 flex items-center gap-1">
-              <ArrowDownRight size={13} /> Sağlanan Kazanç
+              <ArrowDownRight size={13} /> {$t("Sağlanan Kazanç")}
             </p>
             <p class="mt-1 text-lg font-black text-indigo-600 dark:text-indigo-400">
-              %{savedPct.toFixed(0)} Küçülme
+              {$t("%{percent} Küçülme", { percent: savedPct.toFixed(0) })}
             </p>
           </div>
         </div>
 
         <!-- İlerleme Çubuğu -->
         <div class="mb-3">
-          <ProgressBar percent={savedPct} label={`Kazanç: %${savedPct.toFixed(0)} (${fmtSize(Math.max(0, result.before_bytes - result.after_bytes))} tasarruf)`} />
+          <ProgressBar percent={savedPct} label={$t("Kazanç: %{percent} ({size} tasarruf)", { percent: savedPct.toFixed(0), size: fmtSize(Math.max(0, result.before_bytes - result.after_bytes)) })} />
         </div>
 
         <!-- Çıktı Dosya Yolu -->
         <div class="flex items-center gap-2 rounded-lg bg-zinc-100 px-3 py-2 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-          <span class="font-semibold text-zinc-800 dark:text-zinc-200 shrink-0">Kaydedilen Konum:</span>
+          <span class="font-semibold text-zinc-800 dark:text-zinc-200 shrink-0">{$t("Kaydedilen Konum:")}</span>
           <span class="truncate font-mono text-[11px]">{result.output}</span>
         </div>
       </div>

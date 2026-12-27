@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onMount, onDestroy, tick } from "svelte";
-  import type { PdfDocHandle, PdfLink } from "../pdf";
+  import { onDestroy, tick } from "svelte";
+  import { isRenderCancelled, type PdfDocHandle, type PdfLink } from "../pdf";
   import type { Annotation } from "../docStore";
   import { drawSingleAnnotation, defaultHighlighterColors } from "../editor/render";
+  import { t } from "../i18n";
   import { FileText } from "@lucide/svelte";
 
   export let page: number;
@@ -19,9 +20,9 @@
   let canvasEl: HTMLCanvasElement | null = null;
   let overlayEl: HTMLCanvasElement | null = null;
   let textLayerEl: HTMLDivElement | null = null;
-  let pageDims = { width: 595, height: 842 }; // Immutable PDF point dimensions
+  let pageDims = handle.knownPageDimensions(page) ?? handle.estimatedPageSize; // PDF points
   let hasLoadedDims = false;
-  let dimsToken = 0;
+  let withdrawDimsRequest: (() => void) | null = null;
 
   let renderedScale = 0;
   let renderedTextScale = 0;
@@ -31,73 +32,84 @@
   let links: PdfLink[] = [];
   let linksLoadedForKey = "";
 
-  // Serialized + debounced render control to prevent rapid-zoom race conditions
-  let renderToken = 0;
-  let isRenderingInFlight = false;
-  let pendingRenderScale: number | null = null;
+  // Only the latest render matters: starting one aborts the one before it
+  let activeRender: AbortController | null = null;
+  let activeRenderScale = 0;
+  // A canvas that shows nothing yet is drawn into directly; after that it keeps
+  // its picture until the next one is ready, so zooming does not blink
+  let paintedCanvas: HTMLCanvasElement | null = null;
   let zoomDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-  async function updatePageDims() {
-    if (!handle) return;
-    const tok = ++dimsToken;
-    const targetHandle = handle;
-    try {
-      const dims = await targetHandle.getPageDimensions(page);
-      if (tok === dimsToken && handle === targetHandle && dims && dims.width > 0 && dims.height > 0) {
-        pageDims = { width: dims.width, height: dims.height };
+  /** Uses the known page size, or an estimate until the real size arrives. */
+  function initPageDims() {
+    withdrawDimsRequest?.();
+    withdrawDimsRequest = null;
+    const known = handle.knownPageDimensions(page);
+    hasLoadedDims = Boolean(known);
+    applyPageDims(known ?? handle.estimatedPageSize);
+    if (!known) {
+      const targetHandle = handle;
+      withdrawDimsRequest = handle.requestPageDimensions(page, (dims) => {
+        withdrawDimsRequest = null;
+        if (handle !== targetHandle) return;
         hasLoadedDims = true;
-      }
-    } catch (e) {
-      console.warn(`Dims error for page ${page}:`, e);
+        applyPageDims(dims);
+      });
     }
   }
 
-  onMount(() => {
-    updatePageDims();
-  });
+  function applyPageDims(dims: { width: number; height: number }) {
+    if (dims.width <= 0 || dims.height <= 0) return;
+    // Most pages match the estimate; leaving `pageDims` alone avoids an update
+    if (dims.width !== pageDims.width || dims.height !== pageDims.height) {
+      pageDims = { width: dims.width, height: dims.height };
+    }
+  }
 
-  onDestroy(() => {
+  function stopRendering() {
     if (zoomDebounceTimer) {
       clearTimeout(zoomDebounceTimer);
       zoomDebounceTimer = null;
     }
-    renderToken++;
-    dimsToken++;
+    activeRender?.abort();
+    activeRender = null;
+  }
+
+  /** Gives the pixels back at once instead of at the next garbage collection. */
+  function releaseCanvas(canvas: HTMLCanvasElement | null) {
+    if (canvas) canvas.width = canvas.height = 0;
+  }
+
+  onDestroy(() => {
+    withdrawDimsRequest?.();
+    stopRendering();
+    releaseCanvas(canvasEl);
   });
 
-  $: pagePixelWidth = Math.round(pageDims.width * scale);
-  $: pagePixelHeight = Math.round(pageDims.height * scale);
-
   $: if (handle !== lastHandle) {
+    const isReload = lastHandle !== null;
     lastHandle = handle;
-    hasLoadedDims = false;
     isRendered = false;
     renderedScale = 0;
     renderedTextScale = 0;
-    pendingRenderScale = null;
     links = [];
     linksLoadedForKey = "";
-    renderToken++;
-    if (zoomDebounceTimer) {
-      clearTimeout(zoomDebounceTimer);
-      zoomDebounceTimer = null;
-    }
-    updatePageDims();
-    if (isVisible) {
+    stopRendering();
+    initPageDims();
+    if (isReload && isVisible) {
       tick().then(() => scheduleRender(true));
     }
   }
+
+  $: pagePixelWidth = Math.round(pageDims.width * scale);
+  $: pagePixelHeight = Math.round(pageDims.height * scale);
 
   $: if (!isVisible) {
     isRendered = false;
     renderedScale = 0;
     renderedTextScale = 0;
-    pendingRenderScale = null;
-    renderToken++;
-    if (zoomDebounceTimer) {
-      clearTimeout(zoomDebounceTimer);
-      zoomDebounceTimer = null;
-    }
+    stopRendering();
+    releaseCanvas(canvasEl);
   }
 
   $: if (isVisible && canvasEl && (!isRendered || Math.abs(renderedScale - scale) > 0.001 || canvasEl !== lastCanvasEl)) {
@@ -115,49 +127,53 @@
     if (!isVisible || !canvasEl || !handle) return;
 
     if (immediate) {
-      runSerializedRender(targetScale);
+      renderAt(targetScale);
     } else {
       zoomDebounceTimer = setTimeout(() => {
         zoomDebounceTimer = null;
-        runSerializedRender(scale);
+        renderAt(scale);
       }, 70);
     }
   }
 
-  async function runSerializedRender(targetScale: number) {
+  async function renderAt(targetScale: number) {
     if (!isVisible || !canvasEl || !handle) return;
-
-    if (isRenderingInFlight) {
-      pendingRenderScale = targetScale;
-      return;
-    }
-
-    isRenderingInFlight = true;
-    pendingRenderScale = null;
-    const token = ++renderToken;
     const targetHandle = handle;
+    const targetCanvas = canvasEl;
+
+    if (activeRender && activeRenderScale === targetScale) return;
+    activeRender?.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    activeRender = controller;
+    activeRenderScale = targetScale;
 
     try {
       if (!hasLoadedDims) {
-        await updatePageDims();
-        if (token !== renderToken || !canvasEl || !isVisible || handle !== targetHandle) {
-          return;
-        }
+        const dims = await targetHandle.getPageDimensions(page);
+        if (signal.aborted) return;
+        withdrawDimsRequest?.();
+        withdrawDimsRequest = null;
+        hasLoadedDims = true;
+        applyPageDims(dims);
       }
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const renderScale = Math.min(targetScale * dpr, 4.5);
-      const rendered = await targetHandle.renderPage(page, renderScale);
+      const direct = paintedCanvas !== targetCanvas;
+      paintedCanvas = targetCanvas;
+      const rendered = await targetHandle.renderPage(page, renderScale, {
+        signal,
+        urgent: isCurrentPage,
+        ...(direct ? { canvas: targetCanvas } : {}),
+      });
+      if (signal.aborted) return;
 
-      if (token !== renderToken || !canvasEl || !isVisible || handle !== targetHandle) {
-        return;
-      }
-
-      canvasEl.width = rendered.width;
-      canvasEl.height = rendered.height;
-      const ctx = canvasEl.getContext("2d");
-      if (ctx) {
-        ctx.drawImage(rendered, 0, 0);
+      if (!direct) {
+        targetCanvas.width = rendered.width;
+        targetCanvas.height = rendered.height;
+        targetCanvas.getContext("2d")?.drawImage(rendered, 0, 0);
+        releaseCanvas(rendered);
       }
 
       isRendered = true;
@@ -168,15 +184,13 @@
         textLayerEl.style.height = `${Math.round(pageDims.height * targetScale)}px`;
         textLayerEl.style.transform = "";
         try {
-          await targetHandle.renderTextLayer(page, targetScale, textLayerEl);
-          if (token === renderToken) {
-            renderedTextScale = targetScale;
-          }
+          await targetHandle.renderTextLayer(page, targetScale, textLayerEl, signal);
+          if (!signal.aborted) renderedTextScale = targetScale;
         } catch {}
       }
 
       const linkKey = `${targetHandle.path}_${page}`;
-      if (linksLoadedForKey !== linkKey) {
+      if (!signal.aborted && linksLoadedForKey !== linkKey) {
         try {
           const loadedLinks = await targetHandle.getPageLinks(page, 1.0);
           if (handle === targetHandle) {
@@ -188,15 +202,9 @@
         }
       }
     } catch (e) {
-      console.error(`Error rendering continuous page ${page}:`, e);
+      if (!isRenderCancelled(e)) console.error(`Error rendering continuous page ${page}:`, e);
     } finally {
-      isRenderingInFlight = false;
-      if (pendingRenderScale !== null && isVisible && canvasEl) {
-        pendingRenderScale = null;
-        if (Math.abs(renderedScale - scale) > 0.001) {
-          runSerializedRender(scale);
-        }
-      }
+      if (activeRender === controller) activeRender = null;
     }
   }
 
@@ -302,11 +310,11 @@
   <!-- Page Header Tag -->
   <div class="mb-1 flex items-center justify-between w-full px-1 text-[10px] text-zinc-400 dark:text-zinc-500 select-none">
     <span class="inline-flex items-center gap-1 font-semibold {isCurrentPage ? 'text-indigo-600 dark:text-indigo-400' : ''}">
-      <FileText size={11} /> Sayfa {page}
+      <FileText size={11} /> {$t("Sayfa {page}", { page })}
     </span>
     {#if annotations.length > 0}
       <span class="text-[9px] bg-indigo-100 text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-300 px-1.5 py-0.2 rounded-full">
-        {annotations.length} düzenleme
+        {$t("{n} düzenleme", { n: annotations.length })}
       </span>
     {/if}
   </div>
@@ -336,7 +344,7 @@
             type="button"
             class="absolute pointer-events-auto cursor-pointer rounded-xs bg-indigo-500/10 hover:bg-indigo-500/25 transition-colors border border-transparent hover:border-indigo-500/40"
             style="left: {link.rect[0] * scale}px; top: {link.rect[1] * scale}px; width: {(link.rect[2] - link.rect[0]) * scale}px; height: {(link.rect[3] - link.rect[1]) * scale}px;"
-            title={link.url ? link.url : link.destPage ? `Sayfa ${link.destPage}'e git` : 'Bağlantı'}
+            title={link.url ? link.url : link.destPage ? $t("{page}. sayfaya git", { page: link.destPage }) : $t("Bağlantı")}
             on:click|stopPropagation={() => onLinkClick(link)}
           ></button>
         {/each}
@@ -358,15 +366,13 @@
         class="absolute inset-0 w-full h-full pointer-events-none {isCurrentPage ? 'hidden' : ''}"
       ></canvas>
 
-      <!-- Interactive slot for active page -->
-      {#if isCurrentPage}
-        <slot {pagePixelWidth} {pagePixelHeight} {pageDims} />
-      {/if}
+      <!-- What the editor puts on the page -->
+      <slot {pagePixelWidth} {pagePixelHeight} {pageDims} />
     {:else}
       <!-- Virtual Windowing Skeleton Placeholder -->
       <div class="flex h-full w-full flex-col items-center justify-center bg-zinc-50 text-zinc-300 dark:bg-zinc-900 dark:text-zinc-700 select-none">
         <FileText size={32} class="animate-pulse" />
-        <span class="mt-2 text-xs font-medium">Sayfa {page} yükleniyor...</span>
+        <span class="mt-2 text-xs font-medium">{$t("Sayfa {page} yükleniyor...", { page })}</span>
       </div>
     {/if}
   </div>

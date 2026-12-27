@@ -56,7 +56,7 @@ pub fn generate_pptx(
 
     let template_cursor = Cursor::new(BLANK_PPTX);
     let mut template_archive = ZipArchive::new(template_cursor)
-        .map_err(|e| PdfError::Custom(format!("PPTX template error: {}", e)))?;
+        .map_err(|e| PdfError::Custom(format!("PowerPoint şablonu okunamadı: {}", e)))?;
 
     let out_file = File::create(output_path)?;
     let mut zip = ZipWriter::new(out_file);
@@ -68,7 +68,7 @@ pub fn generate_pptx(
 
     for i in 0..template_archive.len() {
         let mut file = template_archive.by_index(i)
-            .map_err(|e| PdfError::Custom(format!("PPTX template read error: {}", e)))?;
+            .map_err(|e| PdfError::Custom(format!("PowerPoint şablonu okunamadı: {}", e)))?;
         let name = file.name().to_string();
 
         if name == "[Content_Types].xml" {
@@ -197,7 +197,7 @@ pub fn generate_pptx(
         zip.write_all(slide_xml.as_bytes())?;
     }
 
-    zip.finish().map_err(|e| PdfError::Custom(format!("ZIP finish error: {}", e)))?;
+    zip.finish().map_err(|e| PdfError::Custom(format!("Office dosyası oluşturulamadı: {}", e)))?;
     Ok(())
 }
 

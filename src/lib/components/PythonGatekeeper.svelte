@@ -16,10 +16,12 @@
     type PythonEnvStatus,
   } from "../api";
   import { pushToast } from "../stores";
+  import { t, tr } from "../i18n";
 
   export let requiredFormat: string = "docx";
   export let compact: boolean = false;
-  $: void requiredFormat;
+  /** Excel and text are also written by the built-in converter, which needs no Python. */
+  $: needsPython = requiredFormat === "docx" || requiredFormat === "pptx";
 
   const dispatch = createEventDispatcher<{
     ready: PythonEnvStatus;
@@ -42,17 +44,19 @@
       if (status.installed && status.packages_ready) {
         dispatch("ready", status);
         if (forceRefresh) {
-          pushToast("Python ve tüm dönüştürme paketleri hazır!", "success");
+          pushToast(tr("Python ve tüm dönüştürme paketleri hazır!"), "success");
         }
       } else if (forceRefresh) {
         if (!status.installed) {
           pushToast(
-            "Henüz Python algılanamadı. Otomatik kurulumu başlatabilir veya python.org'dan indirebilirsiniz.",
+            tr("Henüz Python algılanamadı. Otomatik kurulumu başlatabilir veya python.org'dan indirebilirsiniz."),
             "error"
           );
         } else if (!status.packages_ready) {
           pushToast(
-            `Python (${status.version}) algılandı! Şimdi 'Python İçin Paketleri Otomatik Kur' butonuyla devam edebilirsiniz.`,
+            tr("Python ({version}) algılandı! Şimdi 'Python İçin Paketleri Otomatik Kur' butonuyla devam edebilirsiniz.", {
+              version: String(status.version),
+            }),
             "info"
           );
         }
@@ -69,10 +73,10 @@
     installingPython = true;
     try {
       await installPythonRuntime();
-      pushToast("Python kurulumu tamamlandı! Şimdi dönüştürme paketlerini kurabilirsiniz.", "success");
+      pushToast(tr("Python kurulumu tamamlandı! Şimdi dönüştürme paketlerini kurabilirsiniz."), "success");
       await checkStatus(false);
     } catch (err) {
-      pushToast(`${err}`, "error");
+      pushToast(tr(String(err)), "error");
     } finally {
       installingPython = false;
     }
@@ -86,7 +90,7 @@
       await installPythonPackages();
       installingPackages = false;
       packagesInstalledSuccess = true;
-      pushToast("Tüm dönüştürme paketleri başarıyla kuruldu!", "success");
+      pushToast(tr("Tüm dönüştürme paketleri başarıyla kuruldu!"), "success");
 
       // Yeşil tik onayını kullanıcıya gösterdikten hemen sonra kilidi tamamen kaldır
       setTimeout(async () => {
@@ -95,7 +99,7 @@
       }, 950);
     } catch (err) {
       installingPackages = false;
-      pushToast(`Paket kurulumu tamamlanamadı: ${err}`, "error");
+      pushToast(tr("Paket kurulumu tamamlanamadı: {error}", { error: tr(String(err)) }), "error");
     }
   }
 
@@ -122,10 +126,12 @@
   }
 </script>
 
-{#if loading}
+{#if !needsPython}
+  <slot />
+{:else if loading}
   <div class="flex flex-col items-center justify-center p-8 text-center text-zinc-500 dark:text-zinc-400">
     <RefreshCw size={24} class="animate-spin text-blue-600 mb-3" />
-    <span class="text-xs font-semibold">Dönüştürme ortamı denetleniyor...</span>
+    <span class="text-xs font-semibold">{$t("Dönüştürme ortamı denetleniyor...")}</span>
   </div>
 {:else if status && status.installed && status.packages_ready}
   <!-- Python ve tüm paketler yüklüyse bu uyarı ekranı ASLA gelmez, doğrudan dönüştürme arayüzü açılır -->
@@ -152,21 +158,21 @@
         class="inline-flex items-center gap-1.5 rounded-full bg-blue-50 font-bold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 {compact ? 'text-[10px] px-2 py-0.5 mb-1' : 'text-[11px] px-3 py-1 mb-2'}"
       >
         <Sparkles size={compact ? 11 : 13} />
-        <span>Gelişmiş Ofis Dönüştürücü Motoru</span>
+        <span>{$t("Gelişmiş Ofis Dönüştürücü Motoru")}</span>
       </div>
 
       <h3 class="{compact ? 'text-sm sm:text-base' : 'text-base sm:text-lg'} font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
         {#if packagesInstalledSuccess}
-          Kurulum Tamamlandı!
+          {$t("Kurulum Tamamlandı!")}
         {:else if status && status.installed && !status.packages_ready}
-          Dönüştürme Kütüphaneleri Eksik
+          {$t("Dönüştürme Kütüphaneleri Eksik")}
         {:else}
-          Bu Özellik İçin Python Gereklidir
+          {$t("Bu Özellik İçin Python Gereklidir")}
         {/if}
       </h3>
 
       <p class="mt-1 max-w-lg text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
-        PDF belgelerini, Word (.docx) ve PowerPoint (.pptx) office formatlarına kayıpsız ve koruyarak dönüştürmek için Python altyapısı kullanılmaktadır.
+        {$t("PDF belgelerini, Word (.docx) ve PowerPoint (.pptx) office formatlarına kayıpsız ve koruyarak dönüştürmek için Python altyapısı kullanılmaktadır.")}
       </p>
     </div>
 
@@ -182,10 +188,10 @@
         </div>
         <div class="text-xs">
           <h4 class="font-bold text-emerald-900 dark:text-emerald-200 {compact ? 'text-[11px]' : 'text-xs'}">
-            %100 Güvenli, Yerel ve Bağımsız
+            {$t("%100 Güvenli, Yerel ve Bağımsız")}
           </h4>
           <p class="mt-0.5 text-emerald-800/90 dark:text-emerald-300/80 leading-normal text-[11px]">
-            Python, dünya çapında kabul görmüş resmi ve güvenli bir programlama aracıdır. Dönüştürme esnasında <b>hiçbir dosyanız internete gönderilmez</b>; tüm işlem tamamen kendi bilgisayarınızın işlemcisinde gerçekleşir.
+            {$t("Python, dünya çapında kabul görmüş resmi ve güvenli bir programlama aracıdır. Dönüştürme esnasında")} <b>{$t("hiçbir dosyanız internete gönderilmez")}</b>{$t("; tüm işlem tamamen kendi bilgisayarınızın işlemcisinde gerçekleşir.")}
           </p>
         </div>
       </div>
@@ -205,10 +211,10 @@
                   class="flex h-4 w-4 items-center justify-center rounded-full bg-blue-600 text-[9px] font-bold text-white shrink-0"
                   >1</span
                 >
-                <span>Adım 1: Python Altyapısını Kurun</span>
+                <span>{$t("Adım 1: Python Altyapısını Kurun")}</span>
               </div>
               <p class="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                Uygulama içinden tek tıkla arka planda kurabilir veya resmi web sitesinden indirebilirsiniz.
+                {$t("Uygulama içinden tek tıkla arka planda kurabilir veya resmi web sitesinden indirebilirsiniz.")}
               </p>
             </div>
 
@@ -222,10 +228,10 @@
               >
                 {#if installingPython}
                   <RefreshCw size={13} class="animate-spin" />
-                  <span>Python Kuruluyor...</span>
+                  <span>{$t("Python Kuruluyor...")}</span>
                 {:else}
                   <Download size={13} />
-                  <span>Python'ı Otomatik Kur</span>
+                  <span>{$t("Python'ı Otomatik Kur")}</span>
                 {/if}
               </button>
 
@@ -237,7 +243,7 @@
                 on:click={handleOpenDownload}
               >
                 <ExternalLink size={12} />
-                <span>python.org'dan İndir</span>
+                <span>{$t("python.org'dan İndir")}</span>
               </button>
             </div>
           </div>
@@ -254,16 +260,16 @@
                   class="inline-flex items-center gap-1 rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
                 >
                   <Check size={11} />
-                  Python {status.version ?? ""} Algılandı
+                  {$t("Python {version} Algılandı", { version: status.version ?? "" })}
                 </span>
               </div>
               <p class="mt-1 text-xs font-semibold text-zinc-800 dark:text-zinc-200">
                 {#if packagesInstalledSuccess}
-                  Tüm dönüştürme kütüphaneleri hazır! Dönüştürme ekranı açılıyor...
+                  {$t("Tüm dönüştürme kütüphaneleri hazır! Dönüştürme ekranı açılıyor...")}
                 {:else if installingPackages}
-                  Gerekli dönüştürme paketleri arka planda kuruluyor, lütfen bekleyin...
+                  {$t("Gerekli dönüştürme paketleri arka planda kuruluyor, lütfen bekleyin...")}
                 {:else}
-                  Ofis dönüşümü için gerekli kütüphaneleri tek tıkla tamamlayın.
+                  {$t("Ofis dönüşümü için gerekli kütüphaneleri tek tıkla tamamlayın.")}
                 {/if}
               </p>
             </div>
@@ -274,7 +280,7 @@
                   class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs"
                 >
                   <Check size={14} />
-                  <span>Tamamlandı!</span>
+                  <span>{$t("Tamamlandı!")}</span>
                 </div>
               {:else}
                 <button
@@ -285,10 +291,10 @@
                 >
                   {#if installingPackages}
                     <RefreshCw size={13} class="animate-spin" />
-                    <span>Paketler Kuruluyor...</span>
+                    <span>{$t("Paketler Kuruluyor...")}</span>
                   {:else}
                     <Download size={13} />
-                    <span>Python İçin Paketleri Otomatik Kur</span>
+                    <span>{$t("Python İçin Paketleri Otomatik Kur")}</span>
                   {/if}
                 </button>
               {/if}
@@ -310,17 +316,17 @@
         on:click={() => checkStatus(true)}
       >
         <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
-        <span>Kurulumu Tamamladım, Tekrar Denetle</span>
+        <span>{$t("Kurulumu Tamamladım, Tekrar Denetle")}</span>
       </button>
 
-      <!-- Temel Moda Geç Butonu (İçi şeffaf, sol ana butonla aynı mavi çerçeveli) -->
+      <!-- Python gerektirmeyen biçimlere geçiş (İçi şeffaf, sol ana butonla aynı mavi çerçeveli) -->
       {#if $$slots.default}
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-xl border-2 border-blue-600 bg-transparent px-3 py-1.5 text-xs font-bold text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 active:scale-95 transition-all cursor-pointer"
           on:click={() => dispatch("bypass")}
         >
-          Temel Moda Geç
+          {$t("Python Olmadan Excel veya Metne Dönüştür")}
         </button>
       {/if}
     </div>
