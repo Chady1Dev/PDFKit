@@ -5,6 +5,7 @@ Verifies plain text extraction, UTF-8 BOM encoding, Turkish character integrity,
 
 import os
 import unittest
+from unittest import mock
 from python_engine.converters.txt import convert_pdf_to_txt
 from tests.test_helpers import create_sample_pdf
 
@@ -42,6 +43,13 @@ class TestTxtEngine(unittest.TestCase):
         self.assertIn("--- Sayfa 2 ---", text)
         self.assertIn("Test Belgesi", text)
         self.assertIn("Kahve", text)
+
+    def test_look_alike_characters_are_normalized(self):
+        # What newer PyMuPDF versions return, whichever version is installed here.
+        with mock.patch("pymupdf.Page.get_text", return_value="Test\xa0Belgesi e\xadposta"):
+            self.assertEqual(convert_pdf_to_txt(self.pdf_path, self.output_txt), 0)
+        with open(self.output_txt, "r", encoding="utf-8-sig") as f:
+            self.assertIn("Test Belgesi e-posta", f.read())
 
     def test_txt_page_subset_conversion(self):
         code = convert_pdf_to_txt(self.pdf_path, self.output_txt, pages=[0])

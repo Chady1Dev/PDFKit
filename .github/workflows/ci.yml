@@ -45,5 +45,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
         working-directory: src-tauri

@@ -7,7 +7,7 @@ Extracts plain text in natural reading order with UTF-8 BOM encoding and page de
 from typing import List, Optional
 from python_engine.common.errors import emit_error
 from python_engine.common.input_validation import validate_input_pdf, validate_output_path
-from python_engine.common.progress import emit_progress, emit_success
+from python_engine.common.progress import emit_progress, emit_success, normalize_characters
 
 
 def convert_pdf_to_txt(
@@ -42,7 +42,7 @@ def convert_pdf_to_txt(
                 f.write(header.encode("utf-8"))
 
                 # Extract text using PyMuPDF sorted reading order
-                raw_text = page.get_text("text", sort=True)
+                raw_text = normalize_characters(page.get_text("text", sort=True))
                 lines = raw_text.splitlines()
 
                 trimmed_lines = [l.strip() for l in lines]

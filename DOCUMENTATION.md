@@ -1,6 +1,6 @@
 # PDFkit — Teknik Dokümantasyon
 
-> **Sürüm:** 1.2.0 · **Platform:** Windows 10 / 11 (x64) · **Lisans:** AGPL-3.0-or-later
+> **Sürüm:** 1.2.1 · **Platform:** Windows 10 / 11 (x64) · **Lisans:** AGPL-3.0-or-later
 > **Yığın:** Tauri v2 · Rust 2021 (`lopdf`) · Svelte 5 + TypeScript + Vite + TailwindCSS · `pdf.js` · Python (isteğe bağlı dönüştürme motoru)
 
 Bu belge PDFkit'in mimarisini, modüllerini, IPC sözleşmesini ve çekirdek algoritmalarını açıklar. Kullanıcıya yönelik tanıtım için [README-TR.md](README-TR.md) (İngilizce: [README.md](README.md)) dosyasına bakın.
@@ -51,8 +51,8 @@ Tüm PDF işlemleri (birleştirme, ayırma, döndürme, sıkıştırma, şifrele
 
 | Bileşen | Boyut |
 | :--- | ---: |
-| NSIS kurulum paketi (`PDFkit_1.2.0_x64-setup.exe`) | ~6 MB |
-| MSI kurulum paketi (`PDFkit_1.2.0_x64_tr-TR.msi`) | ~8 MB |
+| NSIS kurulum paketi (`PDFkit_1.2.1_x64-setup.exe`) | ~6 MB |
+| MSI kurulum paketi (`PDFkit_1.2.1_x64_tr-TR.msi`) | ~8 MB |
 | Kurulu uygulama (`pdfkit.exe` + `scripts/`) | ~18 MB |
 | Python yorumlayıcısı (isteğe bağlı) | ~100–150 MB |
 | Dönüştürme paketleri: PPTX / XLSX / TXT için | ~82 MB |
@@ -141,8 +141,8 @@ Aynı denetimler her gönderimde `.github/workflows/ci.yml` ile GitHub üzerinde
 | Dosya | Açıklama |
 | :--- | :--- |
 | `src-tauri/target/release/pdfkit.exe` | Taşınabilir çalıştırılabilir dosya |
-| `src-tauri/target/release/bundle/nsis/PDFkit_1.2.0_x64-setup.exe` | Kurulum sihirbazı |
-| `src-tauri/target/release/bundle/msi/PDFkit_1.2.0_x64_tr-TR.msi` | Kurumsal dağıtım paketi |
+| `src-tauri/target/release/bundle/nsis/PDFkit_1.2.1_x64-setup.exe` | Kurulum sihirbazı |
+| `src-tauri/target/release/bundle/msi/PDFkit_1.2.1_x64_tr-TR.msi` | Kurumsal dağıtım paketi |
 
 > MSI üretimi için `tauri.conf.json` içindeki `bundle.targets` listesinde `"msi"` bulunmalıdır.
 

@@ -7,6 +7,15 @@ import sys
 from typing import Optional
 
 
+def normalize_characters(text: str) -> str:
+    """
+    Replaces look-alikes by the characters people type. Newer PyMuPDF versions report the space
+    of many fonts as a non-breaking space and the hyphen as a soft hyphen; nobody finds
+    "Test Belgesi" in such a text.
+    """
+    return text.replace("\xa0", " ").replace("\xad", "-")
+
+
 def clean_xml_text(s: Optional[str]) -> str:
     """
     Strips illegal XML 1.0 control characters and invalid Unicode codepoints
@@ -15,8 +24,7 @@ def clean_xml_text(s: Optional[str]) -> str:
     """
     if not s:
         return ""
-    # Normalize non-breaking spaces (\xa0) to standard spaces to ensure proper word wrapping
-    s = s.replace("\xa0", " ")
+    s = normalize_characters(s)
     return "".join(
         c
         for c in s

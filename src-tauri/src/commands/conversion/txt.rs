@@ -51,7 +51,9 @@ pub fn generate_txt(
         if trimmed.is_empty() {
             file.write_all("(Bu sayfa görsel içeriklidir veya metin katmanı içermemektedir)\r\n\r\n".as_bytes())?;
         } else {
-            for line in p.text.lines() {
+            // Look-alikes of the space and the hyphen would keep words from being found.
+            let text = p.text.replace('\u{a0}', " ").replace('\u{ad}', "-");
+            for line in text.lines() {
                 file.write_all(line.as_bytes())?;
                 file.write_all(b"\r\n")?;
             }
@@ -78,7 +80,7 @@ mod tests {
         let pages = vec![
             PageTextData {
                 page: 1,
-                text: "Kahve Çekirdeği\nTürkçe karakterler: ç, ğ, ı, ö, ş, ü, Ç, Ğ, İ, Ö, Ş, Ü.".to_string(),
+                text: "Kahve\u{a0}Çekirdeği e\u{ad}posta\nTürkçe karakterler: ç, ğ, ı, ö, ş, ü, Ç, Ğ, İ, Ö, Ş, Ü.".to_string(),
             },
         ];
 
@@ -88,7 +90,7 @@ mod tests {
         let bytes = std::fs::read(&txt_path).expect("read txt");
         assert_eq!(&bytes[0..3], &[0xEF, 0xBB, 0xBF]);
         let text = String::from_utf8(bytes[3..].to_vec()).expect("valid utf-8");
-        assert!(text.contains("Kahve Çekirdeği"));
+        assert!(text.contains("Kahve Çekirdeği e-posta"));
         assert!(text.contains("Türkçe karakterler: ç, ğ, ı, ö, ş, ü, Ç, Ğ, İ, Ö, Ş, Ü."));
 
         let _ = std::fs::remove_file(txt_path);
