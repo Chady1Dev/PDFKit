@@ -1,0 +1,11 @@
+name: "Idea / Öneri"
+description: "Suggest a feature or an improvement / Yeni bir özellik veya iyileştirme önerin"
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: "What would you like? / Ne olsun istersiniz?"
+      description: "What would it help you with? English or Turkish is fine. / Hangi işinizi kolaylaştırır? Türkçe veya İngilizce yazabilirsiniz."
+    validations:
+      required: true

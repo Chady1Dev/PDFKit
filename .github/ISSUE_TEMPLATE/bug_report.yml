@@ -1,0 +1,35 @@
+name: "Bug report / Hata bildirimi"
+description: "Something does not work as expected / Bir şey beklendiği gibi çalışmıyor"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping! You can write in English or Turkish. / Teşekkürler! Türkçe veya İngilizce yazabilirsiniz.
+
+        **Please do not upload PDFs with personal data: everything here is public.**
+        **Lütfen kişisel bilgi içeren PDF yüklemeyin: buradaki her şey herkese açıktır.**
+  - type: textarea
+    id: what
+    attributes:
+      label: "What happened? / Ne oldu?"
+      description: "What did you do, what did you expect, what happened instead? Screenshots help. / Ne yaptınız, ne bekliyordunuz, ne oldu? Ekran görüntüsü çok işe yarar."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: "PDFkit version / PDFkit sürümü"
+      placeholder: "1.2.1"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: "Windows version / Windows sürümü"
+      placeholder: "Windows 11"
+  - type: textarea
+    id: more
+    attributes:
+      label: "Anything else? / Eklemek istediğiniz"
+      description: "For example the kind of PDF: scanned, encrypted, very large. / Örneğin PDF'in türü: taranmış, şifreli, çok büyük."
